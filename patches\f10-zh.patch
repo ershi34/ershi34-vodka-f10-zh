@@ -1,0 +1,268 @@
+diff --git "a/C:\\Users\\Admin\\AppData\\Local\\Temp\\vodka-original-zh\\vodka-0.5.5\\crates\\larp-hle\\src\\settings\\menu.rs" "b/C:\\Users\\Admin\\AppData\\Local\\Temp\\qwenwork\\vodka-src\\src\\vodka-0.5.5\\crates\\larp-hle\\src\\settings\\menu.rs"
+index 8c43640..4661b70 100644
+--- "a/C:\\Users\\Admin\\AppData\\Local\\Temp\\vodka-original-zh\\vodka-0.5.5\\crates\\larp-hle\\src\\settings\\menu.rs"
++++ "b/C:\\Users\\Admin\\AppData\\Local\\Temp\\qwenwork\\vodka-src\\src\\vodka-0.5.5\\crates\\larp-hle\\src\\settings\\menu.rs"
+@@ -360,7 +360,7 @@ fn control_choice_text(row: ControlRow, idx: usize) -> String {
+         | ControlRow::KeyboardDriving
+         | ControlRow::NativeActions
+         | ControlRow::WheelWeaponSwitch => {
+-            if idx != 0 { "on" } else { "off" }.to_owned()
++            if idx != 0 { "开" } else { "关" }.to_owned()
+         }
+         ControlRow::SprintMode => mnk::SprintMode::ALL
+             .get(idx)
+@@ -369,9 +369,9 @@ fn control_choice_text(row: ControlRow, idx: usize) -> String {
+             .as_str()
+             .to_owned(),
+         ControlRow::VehicleAutoCenter => match idx {
+-            0 => "off",
++            0 => "关",
+             1 => "auto (1.5s)",
+-            _ => "on",
++            _ => "开",
+         }
+         .to_owned(),
+         ControlRow::PromptStyle => mnk::PromptMode::ALL
+@@ -403,7 +403,7 @@ fn apply_control_choice(s: &mut State, row: ControlRow, idx: usize) {
+         ControlRow::InvertY => {
+             let on = idx != 0;
+             mnk::set_invert_y(on).map(|p| {
+-                format!("InvertY -> {} ({})", if on { "on" } else { "off" }, file_label(&p))
++                format!("InvertY -> {} ({})", if on { "开" } else { "关" }, file_label(&p))
+             })
+         }
+         ControlRow::SprintMode => {
+@@ -414,7 +414,7 @@ fn apply_control_choice(s: &mut State, row: ControlRow, idx: usize) {
+         ControlRow::KeyboardDriving => {
+             let on = idx != 0;
+             mnk::set_keyboard_driving(on).map(|p| {
+-                format!("KeyboardDriving -> {} ({})", if on { "on" } else { "off" }, file_label(&p))
++                format!("KeyboardDriving -> {} ({})", if on { "开" } else { "关" }, file_label(&p))
+             })
+         }
+         ControlRow::VehicleAutoCenter => {
+@@ -429,7 +429,7 @@ fn apply_control_choice(s: &mut State, row: ControlRow, idx: usize) {
+         ControlRow::NativeActions => {
+             let on = idx != 0;
+             mnk::set_native_actions_enabled(on).map(|p| {
+-                format!("NativeActions -> {} ({})", if on { "on" } else { "off" }, file_label(&p))
++                format!("NativeActions -> {} ({})", if on { "开" } else { "关" }, file_label(&p))
+             })
+         }
+         ControlRow::WheelWeaponSwitch => {
+@@ -437,7 +437,7 @@ fn apply_control_choice(s: &mut State, row: ControlRow, idx: usize) {
+             mnk::set_wheel_weapon_switch_enabled(on).map(|p| {
+                 format!(
+                     "WheelWeaponSwitch -> {} ({})",
+-                    if on { "on" } else { "off" },
++                    if on { "开" } else { "关" },
+                     file_label(&p)
+                 )
+             })
+@@ -647,16 +647,16 @@ fn rule() -> Row {
+ 
+ fn when_text(when: When) -> (&'static str, Tone) {
+     match when {
+-        When::Now => ("now", Tone::Now),
++        When::Now => ("即时", Tone::Now),
+         When::Reset => ("now, resets", Tone::Now),
+-        When::Start(_) => ("next start", Tone::Later),
++        When::Start(_) => ("下次启动", Tone::Later),
+     }
+ }
+ 
+ fn title_bar(page: usize) -> Row {
+-    let mut title = vec![span(1, "Settings", Tone::Heading)];
++    let mut title = vec![span(1, "设置", Tone::Heading)];
+     let mut column = 42;
+-    for (i, name) in ["Picture", "Untested", "Controls"].iter().enumerate() {
++    for (i, name) in ["画面", "未测试", "控制"].iter().enumerate() {
+         let tone = if i == page { Tone::Value } else { Tone::Dim };
+         let text = if i == page {
+             format!("[{name}]")
+@@ -673,72 +673,72 @@ fn title_bar(page: usize) -> Row {
+ fn control_row_view(r: ControlRow) -> (&'static str, String, &'static str, &'static str) {
+     match r {
+         ControlRow::AimSensitivity => (
+-            "Aim sensitivity",
++            "瞄准灵敏度",
+             format!("{:.4}", mnk::aim_sensitivity()),
+-            "now",
++            "即时",
+             "1:1 native mouse sensitivity (rad/count). Hotkeys: [ / ] adjust live.",
+         ),
+         ControlRow::StickSensitivity => (
+-            "Stick sensitivity",
++            "摇杆灵敏度",
+             format!("{:.3}", mnk::stick_sensitivity()),
+-            "now",
++            "即时",
+             "Mouse-to-right-stick speed (used on weapon wheel and Alt RightStickMouse).",
+         ),
+         ControlRow::InvertY => (
+-            "Invert Y",
+-            if mnk::invert_y() { "on" } else { "off" }.to_owned(),
+-            "now",
++            "反转 Y 轴",
++            if mnk::invert_y() { "开" } else { "关" }.to_owned(),
++            "即时",
+             "Invert vertical 1:1 mouse aiming.",
+         ),
+         ControlRow::SprintMode => (
+-            "Sprint mode",
++            "冲刺模式",
+             mnk::sprint_mode().as_str().to_owned(),
+-            "now",
++            "即时",
+             "Optional Auto-Sprint mode: tap (auto-tap A), holda (hold A), click/hold (LS for Standard FPS).",
+         ),
+         ControlRow::KeyboardDriving => (
+-            "Keyboard driving",
+-            if mnk::keyboard_driving_setting() { "on" } else { "off" }.to_owned(),
+-            "now",
++            "键盘驾驶",
++            if mnk::keyboard_driving_setting() { "开" } else { "关" }.to_owned(),
++            "即时",
+             "W/S gas/brake, Shift/Ctrl lean, Space handbrake (boats keep jump), Q/E aircraft yaw. F5 toggles.",
+         ),
+         ControlRow::VehicleAutoCenter => (
+-            "Vehicle auto-center",
++            "载具自动居中",
+             match mnk::vehicle_auto_center_mode() {
+-                AutoCenterMode::Off => "off",
++                AutoCenterMode::Off => "关",
+                 AutoCenterMode::Auto => "auto (1.5s)",
+-                AutoCenterMode::On => "on",
++                AutoCenterMode::On => "开",
+             }
+             .to_owned(),
+-            if crate::vehicle::auto_center_hook_active() { "now" } else { "next start" },
++            if crate::vehicle::auto_center_hook_active() { "即时" } else { "下次启动" },
+             "Vehicle follow camera: auto (1.5s mouse hold), off (never), or on (stock). F8 cycles live.",
+         ),
+         ControlRow::NativeActions => (
+-            "Native PC actions",
+-            if mnk::native_actions_enabled() { "on" } else { "off" }.to_owned(),
+-            "now",
++            "原生 PC 操作",
++            if mnk::native_actions_enabled() { "开" } else { "关" }.to_owned(),
++            "即时",
+             "Surgical GTA VI native controls: wheel weapon switch, H headlights, G quick-throw, X shoulder, Ctrl dive, RMB car aim.",
+         ),
+         ControlRow::WheelWeaponSwitch => (
+-            "Wheel weapon switch",
+-            if mnk::wheel_weapon_switch_enabled() { "on" } else { "off" }.to_owned(),
+-            "now",
++            "滚轮切换武器",
++            if mnk::wheel_weapon_switch_enabled() { "开" } else { "关" }.to_owned(),
++            "即时",
+             "Scroll wheel cycles weapons on foot and items inside Weapon Wheel (Map zoom and Menus unaffected).",
+         ),
+         ControlRow::PromptStyle => (
+-            "Button prompts",
++            "按键提示",
+             mnk::prompt_mode().as_str().to_owned(),
+-            "next start",
++            "下次启动",
+             "On-screen icon style: auto (PC key caps with bindings.ini), keys, xbox, or playstation.",
+         ),
+         ControlRow::Bind(i) => {
+             let m = mnk::CONTROLS[i];
+-            (m.label, mnk::format_binding(m.key), "rebind", m.about)
++            (m.label, mnk::format_binding(m.key), "重新绑定", m.about)
+         }
+         ControlRow::ResetDefaults => (
+-            "Reset controls to defaults",
++            "恢复默认控制",
+             "press Enter".to_owned(),
+-            "now",
++            "即时",
+             "Restore all default Mouse & Keyboard settings and bindings in bindings.ini.",
+         ),
+     }
+@@ -753,7 +753,7 @@ fn show_controls(s: &State) {
+     rows.push(row(
+         Band::Plain,
+         vec![
+-            span(1, "Live Mouse & Keyboard (set in-game Controls preset to Classic).", Tone::Dim),
++            span(1, "实时鼠标键盘（请将游戏内控制预设设为经典）。", Tone::Dim),
+             span(WHEN_AT + 6, format!("{}/{}", at + 1, list.len()), Tone::Dim),
+         ],
+     ));
+@@ -768,14 +768,14 @@ fn show_controls(s: &State) {
+         let (label, value, when, _) = control_row_view(item);
+         let label_tone = if selected { Tone::Heading } else { Tone::Text };
+         let when_tone = match when {
+-            "next start" => Tone::Later,
+-            "rebind" => Tone::Dim,
++            "下次启动" => Tone::Later,
++            "重新绑定" => Tone::Dim,
+             _ => Tone::Now,
+         };
+         let mut spans = vec![span(LABEL_AT, label, label_tone)];
+         if selected && s.menu.rebind.is_some() {
+             spans.push(span(VALUE_AT, "[ Press key... ]", Tone::Later));
+-            spans.push(span(WHEN_AT, "listening", Tone::Later));
++            spans.push(span(WHEN_AT, "监听中", Tone::Later));
+         } else if let Some(e) = s.menu.edit.filter(|_| selected) {
+             spans.push(span(VALUE_AT, format!("< {} >", control_choice_text(item, e)), Tone::Value));
+             spans.push(span(WHEN_AT, when, when_tone));
+@@ -795,7 +795,7 @@ fn show_controls(s: &State) {
+     }
+ 
+     let effect_text = if s.menu.rebind.is_some() {
+-        "Press any keyboard key or Mouse1..Mouse5 to bind. Esc cancels; Delete clears.".to_owned()
++        "按任意键盘键或 Mouse1..Mouse5 进行绑定。Esc 取消，Delete 清除。".to_owned()
+     } else if let Some(ControlRow::Bind(i)) = list.get(at).copied() {
+         format!("Default: {}. Applies immediately and saves to bindings.ini.", mnk::CONTROLS[i].default_text)
+     } else {
+@@ -831,11 +831,11 @@ fn show_controls(s: &State) {
+     rows.push(row(Band::Plain, vec![span(1, status, Tone::Later)]));
+     rows.push(rule());
+     let hints = if s.menu.rebind.is_some() {
+-        "Press key or Mouse1-5   Esc cancel   Delete clear"
++        "按键或 Mouse1-5   Esc 取消   Delete 清除"
+     } else if s.menu.edit.is_some() {
+-        "Left/Right choose   A/Enter set   B/Esc cancel"
++        "左右选择   A/Enter 设置   B/Esc 取消"
+     } else {
+-        "Up/Down move  Left/Right tab  Enter edit/rebind  Esc close  F10 hide"
++        "上下移动   左右切换分页   Enter 编辑/绑定   Esc 关闭   F10 隐藏"
+     };
+     rows.push(row(Band::Plain, vec![span(1, hints, Tone::Dim)]));
+     overlay::show(Panel { columns: COLUMNS, rows });
+@@ -854,8 +854,8 @@ fn show(s: &State) {
+     let mut rows = Vec::new();
+     rows.push(title_bar(page));
+     let about_page = match PAGES[page] {
+-        Page::Picture => "Read in the title's code.",
+-        Page::Untested => "Read by the title; their effect on this host is not known.",
++        Page::Picture => "由游戏代码读取。",
++        Page::Untested => "由游戏读取，在此主机上的实际效果未知。",
+     };
+     rows.push(row(
+         Band::Plain,
+@@ -947,14 +947,14 @@ fn show(s: &State) {
+             Band::Plain,
+             vec![span(
+                 1,
+-                "No hooks for this build: the title's settings are not changed.",
++                "此版本没有可用挂钩，游戏设置不会被修改。",
+                 Tone::Fixed,
+             )],
+         );
+     }
+     rows.push(rule());
+     let hints = if s.menu.edit.is_some() {
+-        "Left/Right choose   A/Enter set   B/Esc cancel"
++        "左右选择   A/Enter 设置   B/Esc 取消"
+     } else {
+         "Up/Down move   Left/Right page   A/Enter change   B/Esc close   F10 hide"
+     };
+@@ -982,3 +982,4 @@ mod tests {
+         }
+     }
+ }
++
+
+

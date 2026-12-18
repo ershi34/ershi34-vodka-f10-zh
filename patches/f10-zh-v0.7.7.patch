@@ -1,0 +1,1160 @@
+diff --git a/crates/larp-gpu/Cargo.toml b/crates/larp-gpu/Cargo.toml
+index 6911d00..77c20ff 100644
+--- a/crates/larp-gpu/Cargo.toml
++++ b/crates/larp-gpu/Cargo.toml
+@@ -17,7 +17,7 @@ smallvec = "1.16"
+ larp-formats.workspace = true
+ larp-pipeline.workspace = true
+ larp-shader = { workspace = true, features = ["host"] }
+-windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Security", "Win32_System_Diagnostics_Debug", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Kernel", "Win32_System_LibraryLoader", "Win32_System_Memory", "Win32_System_Performance", "Win32_System_ProcessStatus", "Win32_System_Registry", "Win32_System_SystemInformation", "Win32_System_Threading"] }
++windows-sys = { workspace = true, features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Security", "Win32_System_Diagnostics_Debug", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Kernel", "Win32_System_LibraryLoader", "Win32_System_Memory", "Win32_System_Performance", "Win32_System_ProcessStatus", "Win32_System_Registry", "Win32_System_SystemInformation", "Win32_System_Threading"] }
+ windows = { workspace = true, features = [
+     "Win32_Graphics_Direct3D",
+     "Win32_Graphics_Direct3D_Fxc",
+diff --git a/crates/larp-gpu/src/overlay.rs b/crates/larp-gpu/src/overlay.rs
+index 4039115..2513872 100644
+--- a/crates/larp-gpu/src/overlay.rs
++++ b/crates/larp-gpu/src/overlay.rs
+@@ -216,6 +216,16 @@ pub(crate) fn shown() -> bool {
+ /// pixel of space on either side and below it.
+ const CELL_W: u32 = 12;
+ const GLYPH_H: u32 = 18;
++
++/// Character width in grid columns: CJK characters occupy two.
++pub fn text_column_width(character: char) -> usize {
++    if font::is_wide(character) { 2 } else { 1 }
++}
++
++/// Width of text in the panel's grid columns.
++pub fn text_width(text: &str) -> usize {
++    text.chars().map(text_column_width).sum()
++}
+ /// Rows' heights before scaling, and the panel's margin.
+ const ROW_H: u32 = 26;
+ const TITLE_H: u32 = 34;
+@@ -567,6 +577,43 @@ pub(crate) struct Picture {
+     pub(crate) pixels: Vec<[u8; 3]>,
+ }
+ 
++fn paint_glyph(
++    pixels: &mut [[u8; 3]],
++    picture: (u32, u32),
++    origin: (u32, u32),
++    scale: f32,
++    glyph: (usize, usize),
++    colour: [u8; 3],
++    coverage: impl Fn(usize, usize) -> f32,
++) {
++    let (width, height) = picture;
++    let (x0, y0) = origin;
++    let (glyph_width, glyph_height) = glyph;
++    let x1 = (x0 + (glyph_width as f32 * scale).ceil() as u32).min(width);
++    let y1 = (y0 + (glyph_height as f32 * scale).ceil() as u32).min(height);
++    for y in y0..y1 {
++        let (v0, v1) = ((y - y0) as f32 / scale, (y + 1 - y0) as f32 / scale);
++        for x in x0..x1 {
++            let (u0, u1) = ((x - x0) as f32 / scale, (x + 1 - x0) as f32 / scale);
++            let mut cover = 0.0f32;
++            for gy in (v0 as usize)..glyph_height.min(v1.ceil() as usize) {
++                let tall = v1.min(gy as f32 + 1.0) - v0.max(gy as f32);
++                for gx in (u0 as usize)..glyph_width.min(u1.ceil() as usize) {
++                    cover += coverage(gx, gy) * tall * (u1.min(gx as f32 + 1.0) - u0.max(gx as f32));
++                }
++            }
++            let cover = (cover / ((u1 - u0) * (v1 - v0))).clamp(0.0, 1.0);
++            if cover > 0.0 {
++                let at = (y * width + x) as usize;
++                let under = pixels[at];
++                pixels[at] = std::array::from_fn(|n| {
++                    (f32::from(under[n]) + (f32::from(colour[n]) - f32::from(under[n])) * cover).round() as u8
++                });
++            }
++        }
++    }
++}
++
+ /// Draws `panel` as `look` has it. An edge is its place before scaling
+ /// times the look's scale, rounded to a pixel. A glyph's pixels are laid
+ /// over the picture by how much of each of the picture's they cover, so
+@@ -681,47 +728,62 @@ fn raster(panel: &Panel, look: Look) -> Picture {
+         let stripe = px(2).max(1);
+         fill(one, one, width.saturating_sub(one), (one + stripe).min(height), p.accent);
+     }
+-    for (column, top, big, text, colour) in texts {
+-        for (i, c) in text.chars().enumerate() {
+-            let column = column + i as u32 * big;
+-            if column + big > u32::from(panel.columns) {
++    let needs_cjk = texts.iter().any(|(_, _, _, text, _)| text.chars().any(font::is_wide));
++    let cjk_font = needs_cjk.then(font::CjkFont::open).flatten();
++    let mut cjk_glyphs = std::collections::HashMap::new();
++    for (start_column, top, big, text, colour) in texts {
++        let mut column = start_column;
++        for c in text.chars() {
++            let wide = font::is_wide(c);
++            let columns = if wide { 2 * big } else { big };
++            if column + columns > u32::from(panel.columns) {
+                 break;
+             }
+-            if c == ' ' {
+-                continue;
+-            }
+-            let glyph = font::glyph(c);
+-            let left = look.margin + column * CELL_W + big;
+-            // The picture's pixels for one of the glyph's.
+-            let k = look.scale * big as f32;
+-            let (x0, y0) = (px(left), px(top));
+-            // Sampling below uses the rounded origin. Rounding the far
+-            // edge separately can lose the final partial column or row.
+-            let x1 = (x0 + (glyph[0].len() as f32 * k).ceil() as u32).min(width);
+-            let y1 = (y0 + (GLYPH_H as f32 * k).ceil() as u32).min(height);
+-            for y in y0..y1 {
+-                let (v0, v1) = ((y - y0) as f32 / k, (y + 1 - y0) as f32 / k);
+-                for x in x0..x1 {
+-                    let (u0, u1) = ((x - x0) as f32 / k, (x + 1 - x0) as f32 / k);
+-                    let mut cover = 0.0f32;
+-                    for gy in (v0 as usize)..glyph.len().min(v1.ceil() as usize) {
+-                        let tall = v1.min(gy as f32 + 1.0) - v0.max(gy as f32);
+-                        for gx in (u0 as usize)..glyph[gy].len().min(u1.ceil() as usize) {
+-                            if glyph[gy][gx] {
+-                                cover += tall * (u1.min(gx as f32 + 1.0) - u0.max(gx as f32));
+-                            }
+-                        }
+-                    }
+-                    let cover = (cover / ((u1 - u0) * (v1 - v0))).clamp(0.0, 1.0);
+-                    if cover > 0.0 {
+-                        let at = (y * width + x) as usize;
+-                        let under = pixels[at];
+-                        pixels[at] = std::array::from_fn(|n| {
+-                            (f32::from(under[n]) + (f32::from(colour[n]) - f32::from(under[n])) * cover).round() as u8
+-                        });
++            if c != ' ' {
++                let k = look.scale * big as f32;
++                if wide {
++                    let glyph = *cjk_glyphs
++                        .entry(c)
++                        .or_insert_with(|| cjk_font.as_ref().and_then(|font| font.glyph(c)));
++                    if let Some(glyph) = glyph {
++                        let left = look.margin + column * CELL_W;
++                        paint_glyph(
++                            &mut pixels,
++                            (width, height),
++                            (px(left), px(top)),
++                            k,
++                            (font::CJK_WIDTH, font::CJK_HEIGHT),
++                            colour,
++                            |x, y| f32::from(glyph.pixels[y][x]) / 64.0,
++                        );
++                    } else {
++                        let glyph = font::glyph(c);
++                        let left = look.margin + column * CELL_W + 7 * big;
++                        paint_glyph(
++                            &mut pixels,
++                            (width, height),
++                            (px(left), px(top)),
++                            k,
++                            (glyph[0].len(), glyph.len()),
++                            colour,
++                            |x, y| if glyph[y][x] { 1.0 } else { 0.0 },
++                        );
+                     }
++                } else {
++                    let glyph = font::glyph(c);
++                    let left = look.margin + column * CELL_W + big;
++                    paint_glyph(
++                        &mut pixels,
++                        (width, height),
++                        (px(left), px(top)),
++                        k,
++                        (glyph[0].len(), glyph.len()),
++                        colour,
++                        |x, y| if glyph[y][x] { 1.0 } else { 0.0 },
++                    );
+                 }
+             }
++            column += columns;
+         }
+     }
+     Picture {
+diff --git a/crates/larp-gpu/src/overlay/font.rs b/crates/larp-gpu/src/overlay/font.rs
+index 3e741f3..081b1d7 100644
+--- a/crates/larp-gpu/src/overlay/font.rs
++++ b/crates/larp-gpu/src/overlay/font.rs
+@@ -107,6 +107,145 @@ const GLYPHS: [&str; 95] = [
+ pub(crate) const WIDTH: usize = 5;
+ pub(crate) const HEIGHT: usize = 9;
+ 
++use std::ptr;
++
++use windows_sys::Win32::Graphics::Gdi::{
++    CreateCompatibleDC, CreateFontW, DEFAULT_CHARSET, DeleteDC, DeleteObject, FW_NORMAL,
++    GGI_MARK_NONEXISTING_GLYPHS, GGO_GRAY8_BITMAP, GLYPHMETRICS, GetGlyphIndicesW,
++    GetGlyphOutlineW, GetTextFaceW, HDC, HFONT, MAT2, SelectObject,
++};
++
++/// Full-width cells for CJK text use two overlay columns.
++pub(crate) const CJK_WIDTH: usize = 24;
++pub(crate) const CJK_HEIGHT: usize = 18;
++
++#[derive(Clone, Copy)]
++pub(crate) struct CjkGlyph {
++    /// Gray coverage from 0 to 64, as returned by GDI.
++    pub(crate) pixels: [[u8; CJK_WIDTH]; CJK_HEIGHT],
++}
++
++/// Columns in the overlay grid occupied by a character.
++pub(crate) fn is_wide(c: char) -> bool {
++    matches!(c as u32,
++        0x1100..=0x11FF | 0x2E80..=0xA4CF | 0xAC00..=0xD7A3 |
++        0xF900..=0xFAFF | 0xFE10..=0xFE19 | 0xFE30..=0xFE6F |
++        0xFF00..=0xFF60 | 0xFFE0..=0xFFE6 | 0x20000..=0x3FFFD)
++}
++
++pub(crate) struct CjkFont {
++    dc: HDC,
++    font: HFONT,
++}
++
++impl CjkFont {
++    /// Open an installed CJK face. No font files are copied into the game.
++    pub(crate) fn open() -> Option<Self> {
++        ["Microsoft YaHei UI", "Microsoft YaHei", "DengXian", "SimHei", "Noto Sans SC", "SimSun"]
++            .into_iter()
++            .find_map(Self::open_named)
++    }
++
++    fn open_named(name: &str) -> Option<Self> {
++        let face: Vec<u16> = name.encode_utf16().chain([0]).collect();
++        // SAFETY: face is NUL-terminated and all handles are checked before use.
++        unsafe {
++            let dc = CreateCompatibleDC(ptr::null_mut());
++            if dc.is_null() {
++                return None;
++            }
++            let font = CreateFontW(
++                -(CJK_HEIGHT as i32),
++                0,
++                0,
++                0,
++                FW_NORMAL.cast_signed(),
++                0,
++                0,
++                0,
++                u32::from(DEFAULT_CHARSET),
++                0,
++                0,
++                4,
++                0,
++                face.as_ptr(),
++            );
++            if font.is_null() {
++                DeleteDC(dc);
++                return None;
++            }
++            SelectObject(dc, font);
++            let mut got = [0u16; 64];
++            let length = GetTextFaceW(dc, got.len() as i32, got.as_mut_ptr());
++            let length = usize::try_from(length).unwrap_or(0).min(got.len());
++            let actual = String::from_utf16_lossy(&got[..length]);
++            if !actual.trim_end_matches(char::from(0)).eq_ignore_ascii_case(name) {
++                DeleteDC(dc);
++                DeleteObject(font);
++                return None;
++            }
++            Some(Self { dc, font })
++        }
++    }
++
++    pub(crate) fn glyph(&self, character: char) -> Option<CjkGlyph> {
++        let mut units = [0u16; 2];
++        let [unit] = *character.encode_utf16(&mut units) else {
++            return None;
++        };
++        let mut index = u16::MAX;
++        let mut metrics = GLYPHMETRICS::default();
++        let one = windows_sys::Win32::Graphics::Gdi::FIXED { fract: 0, value: 1 };
++        let zero = windows_sys::Win32::Graphics::Gdi::FIXED { fract: 0, value: 0 };
++        let transform = MAT2 { eM11: one, eM12: zero, eM21: zero, eM22: one };
++        // SAFETY: the UTF-16 unit, output index and metrics point to live local storage.
++        let size = unsafe {
++            GetGlyphIndicesW(self.dc, &raw const unit, 1, &raw mut index, GGI_MARK_NONEXISTING_GLYPHS);
++            if index == u16::MAX {
++                return None;
++            }
++            GetGlyphOutlineW(self.dc, u32::from(unit), GGO_GRAY8_BITMAP, &raw mut metrics, 0, ptr::null_mut(), &raw const transform)
++        };
++        let width = usize::try_from(metrics.gmBlackBoxX).ok()?;
++        let height = usize::try_from(metrics.gmBlackBoxY).ok()?;
++        if size == u32::MAX || width == 0 || height == 0 || width > CJK_WIDTH || height > CJK_HEIGHT {
++            return None;
++        }
++        let size = usize::try_from(size).ok()?;
++        let stride = (width + 3) & !3;
++        if size < stride.checked_mul(height)? {
++            return None;
++        }
++        let mut source = vec![0u8; size];
++        // SAFETY: source has the byte count reported by the measuring call.
++        let written = unsafe {
++            GetGlyphOutlineW(self.dc, u32::from(unit), GGO_GRAY8_BITMAP, &raw mut metrics, size as u32, source.as_mut_ptr().cast(), &raw const transform)
++        };
++        if written != size as u32 {
++            return None;
++        }
++        let mut pixels = [[0u8; CJK_WIDTH]; CJK_HEIGHT];
++        let left = (CJK_WIDTH - width) / 2;
++        let top = (CJK_HEIGHT - height) / 2;
++        for y in 0..height {
++            for x in 0..width {
++                pixels[top + y][left + x] = source[y * stride + x].min(64);
++            }
++        }
++        Some(CjkGlyph { pixels })
++    }
++}
++
++impl Drop for CjkFont {
++    fn drop(&mut self) {
++        // SAFETY: both handles are owned here; deleting the DC deselects the font first.
++        unsafe {
++            DeleteDC(self.dc);
++            DeleteObject(self.font);
++        }
++    }
++}
++
+ /// The glyph of `c` as rows of bits (bit 4 the left column), a box for
+ /// what the font does not have.
+ fn rows(c: char) -> [u8; HEIGHT] {
+diff --git a/crates/larp-hle/build.rs b/crates/larp-hle/build.rs
+new file mode 100644
+index 0000000..77c1c77
+--- /dev/null
++++ b/crates/larp-hle/build.rs
+@@ -0,0 +1,102 @@
++use std::collections::BTreeMap;
++use std::env;
++use std::fmt::Write as _;
++use std::fs;
++use std::path::PathBuf;
++
++fn main() {
++    let root = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").expect("manifest directory"));
++    let source = root.join("../../launcher/src/locales/zh-CN.ts");
++    println!("cargo:rerun-if-changed={}", source.display());
++    let text = fs::read_to_string(&source).expect("read Simplified Chinese locale");
++    let entries = parse(&text).expect("parse Simplified Chinese locale");
++    let mut generated = String::from("const TRANSLATIONS: &[(&str, &str)] = &[\n");
++    for (english, chinese) in entries {
++        writeln!(generated, "    ({english:?}, {chinese:?}),").expect("write locale entry");
++    }
++    generated.push_str("];\n\npub(super) fn lookup(text: &str) -> Option<&'static str> {\n    TRANSLATIONS\n        .binary_search_by(|(english, _)| (*english).cmp(text))\n        .ok()\n        .map(|index| TRANSLATIONS[index].1)\n}\n");
++    let output = PathBuf::from(env::var_os("OUT_DIR").expect("build output directory")).join("zh_cn.rs");
++    fs::write(output, generated).expect("write embedded Simplified Chinese locale");
++}
++
++fn parse(text: &str) -> Result<BTreeMap<String, String>, String> {
++    let mut entries = BTreeMap::new();
++    for (number, line) in text.lines().enumerate() {
++        let line = line.trim();
++        if !line.starts_with('"') {
++            continue;
++        }
++        let (english, tail) = quoted(line).map_err(|error| format!("line {}: {error}", number + 1))?;
++        let tail = tail.trim_start().strip_prefix(':').ok_or_else(|| format!("line {}: expected colon", number + 1))?.trim_start();
++        let (chinese, tail) = quoted(tail).map_err(|error| format!("line {}: {error}", number + 1))?;
++        if !tail.trim().trim_end_matches(',').trim().is_empty() {
++            return Err(format!("line {}: unexpected content after value", number + 1));
++        }
++        if entries.insert(english.clone(), chinese).is_some() {
++            return Err(format!("line {}: duplicate translation key {english:?}", number + 1));
++        }
++    }
++    if entries.is_empty() {
++        return Err("no translations found".to_owned());
++    }
++    Ok(entries)
++}
++
++fn quoted(text: &str) -> Result<(String, &str), String> {
++    let bytes = text.as_bytes();
++    if bytes.first() != Some(&b'"') {
++        return Err("expected quoted string".to_owned());
++    }
++    let mut value = String::new();
++    let mut at = 1;
++    while at < bytes.len() {
++        match bytes[at] {
++            b'"' => return Ok((value, &text[at + 1..])),
++            b'\\' => {
++                at += 1;
++                let escaped = *bytes.get(at).ok_or_else(|| "unfinished escape".to_owned())?;
++                match escaped {
++                    b'"' => value.push('"'),
++                    b'\\' => value.push('\\'),
++                    b'/' => value.push('/'),
++                    b'b' => value.push('\u{0008}'),
++                    b'f' => value.push('\u{000C}'),
++                    b'n' => value.push('\n'),
++                    b'r' => value.push('\r'),
++                    b't' => value.push('\t'),
++                    b'u' => {
++                        let first = hex_unit(text, at + 1)?;
++                        at += 4;
++                        let scalar = if (0xD800..=0xDBFF).contains(&first) {
++                            if !text.get(at + 1..at + 3).is_some_and(|next| next == "\\u") {
++                                return Err("unpaired high surrogate".to_owned());
++                            }
++                            let second = hex_unit(text, at + 3)?;
++                            if !(0xDC00..=0xDFFF).contains(&second) {
++                                return Err("invalid surrogate pair".to_owned());
++                            }
++                            at += 6;
++                            0x10000 + ((u32::from(first) - 0xD800) << 10) + (u32::from(second) - 0xDC00)
++                        } else {
++                            u32::from(first)
++                        };
++                        value.push(char::from_u32(scalar).ok_or_else(|| "invalid Unicode escape".to_owned())?);
++                    }
++                    _ => return Err(format!("unsupported escape \\{}", char::from(escaped))),
++                }
++                at += 1;
++            }
++            _ => {
++                let character = text[at..].chars().next().ok_or_else(|| "invalid UTF-8 boundary".to_owned())?;
++                value.push(character);
++                at += character.len_utf8();
++            }
++        }
++    }
++    Err("unterminated string".to_owned())
++}
++
++fn hex_unit(text: &str, at: usize) -> Result<u16, String> {
++    u16::from_str_radix(text.get(at..at + 4).ok_or_else(|| "short Unicode escape".to_owned())?, 16)
++        .map_err(|_| "invalid Unicode escape".to_owned())
++}
+diff --git a/crates/larp-hle/src/settings/menu.rs b/crates/larp-hle/src/settings/menu.rs
+index 299c399..46a6f01 100644
+--- a/crates/larp-hle/src/settings/menu.rs
++++ b/crates/larp-hle/src/settings/menu.rs
+@@ -7,6 +7,10 @@
+ 
+ mod fov;
+ 
++mod zh_cn {
++    include!(concat!(env!("OUT_DIR"), "/zh_cn.rs"));
++}
++
+ use std::time::{Duration, Instant};
+ 
+ use larp_game::settings::{Page, Target, When};
+@@ -15,7 +19,7 @@ use larp_gpu::overlay::{self, Band, Panel, Row, Span, Tone, advisor};
+ use crate::modules::gameinput::mnk;
+ use crate::vehicle::AutoCenterMode;
+ 
+-use super::{Pick, QUEUED, State, file, save_choice, state};
++use super::{Pick, QUEUED, State, save_choice, state};
+ 
+ /// The menu's actions, as bits of what is held.
+ pub const UP: u32 = 1;
+@@ -324,22 +328,20 @@ fn poll(s: &mut State, held: u32, anything: bool, raw_vks: &[u8]) -> bool {
+                 s.menu.note = Some("Rebind cancelled.".to_owned());
+             } else if vk == 0x2E /* Delete */ {
+                 s.menu.note = Some(match mnk::set_binding(meta.key, None) {
+-                    Ok(path) => format!(
+-                        "Cleared {} (saved {}).",
+-                        meta.label,
+-                        path.file_name().and_then(|n| n.to_str()).unwrap_or("bindings.ini")
++                    Ok(path) => translated_format(
++                        "Cleared {0} (saved {1}).",
++                        &[meta.label, path.file_name().and_then(|n| n.to_str()).unwrap_or("bindings.ini")],
+                     ),
+-                    Err(e) => format!("Cleared {}, could not save ({e}).", meta.label),
++                    Err(e) => translated_format("Cleared {0}, could not save ({1}).", &[meta.label, &e.to_string()]),
+                 });
+             } else {
+                 let name = mnk::vk_name(vk);
+                 s.menu.note = Some(match mnk::set_binding(meta.key, Some(vk)) {
+-                    Ok(path) => format!(
+-                        "Bound {} -> {name} ({}).",
+-                        meta.label,
+-                        path.file_name().and_then(|n| n.to_str()).unwrap_or("bindings.ini")
++                    Ok(path) => translated_format(
++                        "Bound {0} -> {1} ({2}).",
++                        &[meta.label, &name, path.file_name().and_then(|n| n.to_str()).unwrap_or("bindings.ini")],
+                     ),
+-                    Err(e) => format!("Could not bind {} -> {name} ({e}).", meta.label),
++                    Err(e) => translated_format("Could not bind {0} -> {1} ({2}).", &[meta.label, &name, &e.to_string()]),
+                 });
+             }
+             show(s);
+@@ -505,27 +507,30 @@ fn apply_control_choice(s: &mut State, row: ControlRow, idx: usize) {
+     let res = match row {
+         ControlRow::AimSensitivity => {
+             let v = AIM_SENS_STEPS[idx.min(AIM_SENS_STEPS.len() - 1)];
+-            mnk::set_aim_sensitivity(v).map(|p| format!("AimSensitivity -> {v:.4} ({})", file_label(&p)))
++            mnk::set_aim_sensitivity(v)
++                .map(|p| translated_format("AimSensitivity -> {0} ({1})", &[&format!("{v:.4}"), &file_label(&p)]))
+         }
+         ControlRow::StickSensitivity => {
+             let v = STICK_SENS_STEPS[idx.min(STICK_SENS_STEPS.len() - 1)];
+-            mnk::set_stick_sensitivity(v).map(|p| format!("Sensitivity -> {v:.3} ({})", file_label(&p)))
++            mnk::set_stick_sensitivity(v)
++                .map(|p| translated_format("Sensitivity -> {0} ({1})", &[&format!("{v:.3}"), &file_label(&p)]))
+         }
+         ControlRow::InvertY => {
+             let on = idx != 0;
+             mnk::set_invert_y(on).map(|p| {
+-                format!("InvertY -> {} ({})", if on { "on" } else { "off" }, file_label(&p))
++                translated_format("InvertY -> {0} ({1})", &[if on { "on" } else { "off" }, &file_label(&p)])
+             })
+         }
+         ControlRow::SprintMode => {
+             let mode = mnk::SprintMode::ALL.get(idx).copied().unwrap_or_default();
+-            mnk::set_sprint_mode(mode)
+-                .map(|p| format!("SprintMode -> {} ({})", mode.as_str(), file_label(&p)))
++            mnk::set_sprint_mode(mode).map(|p| {
++                translated_format("SprintMode -> {0} ({1})", &[mode.as_str(), &file_label(&p)])
++            })
+         }
+         ControlRow::KeyboardDriving => {
+             let on = idx != 0;
+             mnk::set_keyboard_driving(on).map(|p| {
+-                format!("KeyboardDriving -> {} ({})", if on { "on" } else { "off" }, file_label(&p))
++                translated_format("KeyboardDriving -> {0} ({1})", &[if on { "on" } else { "off" }, &file_label(&p)])
+             })
+         }
+         ControlRow::VehicleAutoCenter => {
+@@ -534,42 +539,42 @@ fn apply_control_choice(s: &mut State, row: ControlRow, idx: usize) {
+                 1 => AutoCenterMode::Auto,
+                 _ => AutoCenterMode::On,
+             };
+-            mnk::set_vehicle_auto_center_mode(mode)
+-                .map(|p| format!("VehicleAutoCenter -> {} ({})", mode.as_str(), file_label(&p)))
++            mnk::set_vehicle_auto_center_mode(mode).map(|p| {
++                translated_format("VehicleAutoCenter -> {0} ({1})", &[mode.as_str(), &file_label(&p)])
++            })
+         }
+         ControlRow::NativeActions => {
+             let on = idx != 0;
+             mnk::set_native_actions_enabled(on).map(|p| {
+-                format!("NativeActions -> {} ({})", if on { "on" } else { "off" }, file_label(&p))
++                translated_format("NativeActions -> {0} ({1})", &[if on { "on" } else { "off" }, &file_label(&p)])
+             })
+         }
+         ControlRow::WheelWeaponSwitch => {
+             let on = idx != 0;
+             mnk::set_wheel_weapon_switch_enabled(on).map(|p| {
+-                format!(
+-                    "WheelWeaponSwitch -> {} ({})",
+-                    if on { "on" } else { "off" },
+-                    file_label(&p)
++                translated_format(
++                    "WheelWeaponSwitch -> {0} ({1})",
++                    &[if on { "on" } else { "off" }, &file_label(&p)],
+                 )
+             })
+         }
+         ControlRow::AutoPadLayout => {
+             let on = idx != 0;
+             mnk::set_auto_pad_layout(on).map(|p| {
+-                format!("AutoPadLayout -> {} ({})", if on { "on" } else { "off" }, file_label(&p))
++                translated_format("AutoPadLayout -> {0} ({1})", &[if on { "on" } else { "off" }, &file_label(&p)])
+             })
+         }
+         ControlRow::PromptStyle => {
+             let mode = mnk::PromptMode::ALL.get(idx).copied().unwrap_or_default();
+             mnk::set_prompt_mode(mode).map(|p| {
+-                format!("Prompts -> {} (next start, {})", mode.as_str(), file_label(&p))
++                translated_format("Prompts -> {0} (next start, {1})", &[mode.as_str(), &file_label(&p)])
+             })
+         }
+         ControlRow::PadSetting(_) | ControlRow::Bind(_) | ControlRow::ResetDefaults => return,
+     };
+     s.menu.note = Some(match res {
+         Ok(msg) => msg,
+-        Err(e) => format!("Could not save bindings.ini ({e})."),
++        Err(e) => translated_format("Could not save bindings.ini ({0}).", &[&e.to_string()]),
+     });
+ }
+ 
+@@ -643,11 +648,11 @@ fn act_on_controls(s: &mut State, act: u32) {
+             }
+             ControlRow::ResetDefaults => {
+                 s.menu.note = Some(match mnk::reset_defaults() {
+-                    Ok(p) => format!(
+-                        "Reset controls to defaults ({}).",
+-                        p.file_name().and_then(|n| n.to_str()).unwrap_or("bindings.ini")
++                    Ok(p) => translated_format(
++                        "Reset controls to defaults ({0}).",
++                        &[p.file_name().and_then(|n| n.to_str()).unwrap_or("bindings.ini")],
+                     ),
+-                    Err(e) => format!("Could not reset bindings.ini ({e})."),
++                    Err(e) => translated_format("Could not reset bindings.ini ({0}).", &[&e.to_string()]),
+                 });
+             }
+             _ => s.menu.edit = Some(control_current_idx(row)),
+@@ -692,8 +697,9 @@ fn act_on(s: &mut State, act: u32) {
+     } else if act & CONFIRM != 0 {
+         match s.opts[o].def.env.filter(|_| s.opts[o].env.is_some()) {
+             Some(var) => {
+-                s.menu.note = Some(format!(
+-                    "Fixed by {var} in the environment: not changed here."
++                s.menu.note = Some(translated_format(
++                    "Fixed by {0} in the environment: not changed here.",
++                    &[var],
+                 ))
+             }
+             None => {
+@@ -766,23 +772,73 @@ fn change(s: &mut State, o: usize, to: Pick) {
+ }
+ 
+ fn wrap(text: &str, width: usize) -> Vec<String> {
++    let text = translated(text);
+     let mut lines = vec![String::new()];
++    let mut used = 0;
+     for word in text.split_whitespace() {
+-        let line = lines.last_mut().expect("one line at least");
+-        if !line.is_empty() && line.len() + 1 + word.len() > width {
+-            lines.push(word.to_owned());
+-        } else {
+-            if !line.is_empty() {
++        let word_width = overlay::text_width(word);
++        let separator = usize::from(used > 0);
++        if used + separator + word_width <= width {
++            let line = lines.last_mut().expect("one line at least");
++            if separator != 0 {
+                 line.push(' ');
+             }
+             line.push_str(word);
++            used += separator + word_width;
++        } else {
++            if used != 0 {
++                lines.push(String::new());
++                used = 0;
++            }
++            for character in word.chars() {
++                let cells = overlay::text_column_width(character);
++                if used + cells > width && used != 0 {
++                    lines.push(String::new());
++                    used = 0;
++                }
++                lines.last_mut().expect("one line at least").push(character);
++                used += cells;
++            }
+         }
+     }
+     lines
+ }
+ 
++fn translated_format(template: &str, values: &[&str]) -> String {
++    let mut text = translated(template).to_owned();
++    for (index, value) in values.iter().enumerate() {
++        text = text.replace(&format!("{{{index}}}"), translated(value));
++    }
++    text
++}
++
++fn truncate(text: &str, width: usize) -> String {
++    let text = zh_cn::lookup(text).unwrap_or(text);
++    if overlay::text_width(text) <= width {
++        return text.to_owned();
++    }
++    let mut tail = Vec::new();
++    let mut used = 3;
++    for character in text.chars().rev() {
++        let cells = overlay::text_column_width(character);
++        if used + cells > width {
++            break;
++        }
++        tail.push(character);
++        used += cells;
++    }
++    tail.reverse();
++    format!("...{}", tail.into_iter().collect::<String>())
++}
++
+ fn span(column: u16, text: impl Into<String>, tone: Tone) -> Span {
+-    Span { column, text: text.into(), tone }
++    let text = text.into();
++    let text = translated(&text).to_owned();
++    Span { column, text, tone }
++}
++
++pub(super) fn translated(text: &str) -> &str {
++    zh_cn::lookup(text).unwrap_or(text)
+ }
+ 
+ fn row(band: Band, spans: Vec<Span>) -> Row {
+@@ -801,18 +857,33 @@ fn when_text(when: When) -> (&'static str, Tone) {
+     }
+ }
+ 
++fn effect_when_text(when: When) -> String {
++    match when {
++        When::Now => translated_format("Takes effect at once.", &[]),
++        When::Reset => translated_format(
++            "Takes effect at once: the title makes its renderer's resources again.",
++            &[],
++        ),
++        When::Start(why) => translated_format("Takes effect at the next start ({0}).", &[why]),
++    }
++}
++
+ fn title_bar(page: usize) -> Row {
+     let mut title = vec![span(1, "Settings", Tone::Heading)];
++    let names: Vec<_> = PAGE_NAMES
++        .iter()
++        .map(|name| zh_cn::lookup(name).unwrap_or(name))
++        .collect();
+     // Reserve two bracket columns per tab and one space after each.
+-    let mut column = COLUMNS - PAGE_NAMES.iter().map(|name| name.len() as u16 + 3).sum::<u16>();
+-    for (i, name) in PAGE_NAMES.iter().enumerate() {
++    let mut column = COLUMNS - names.iter().map(|name| (overlay::text_width(name) + 3) as u16).sum::<u16>();
++    for (i, name) in names.iter().enumerate() {
+         let tone = if i == page { Tone::Value } else { Tone::Dim };
+         let text = if i == page {
+             format!("[{name}]")
+         } else {
+             format!(" {name} ")
+         };
+-        let width = text.len() as u16 + 1;
++        let width = (overlay::text_width(&text) + 1) as u16;
+         title.push(span(column, text, tone));
+         column += width;
+     }
+@@ -978,7 +1049,7 @@ fn show_controls(s: &State) {
+     } else if s.menu.rebind.is_some() {
+         "Press any keyboard key or Mouse1..Mouse5 to bind. Esc cancels; Delete clears.".to_owned()
+     } else if let Some(ControlRow::Bind(i)) = list.get(at).copied() {
+-        format!("Default: {}. Applies immediately and saves to bindings.ini.", mnk::CONTROLS[i].default_text)
++        translated_format("Default: {0}. Applies immediately and saves to bindings.ini.", &[mnk::CONTROLS[i].default_text])
+     } else {
+         "Applies immediately and saves to bindings.ini. Hotkeys: F5 on-foot, F6 cursor, F8 auto-center, [/] sens.".to_owned()
+     };
+@@ -996,24 +1067,12 @@ fn show_controls(s: &State) {
+             return super::ours_status(o.def);
+         }
+         match mnk::bindings_path() {
+-            Some(p) => format!("File: {}", p.display()),
++            Some(p) => translated_format("File: {0}", &[&p.display().to_string()]),
+             None => "Inactive: Mouse & Keyboard disabled (LARP_MNK=0, Enabled=0, or invalid bindings.ini).".to_owned(),
+         }
+     });
+     let max_status = (COLUMNS - 2) as usize;
+-    let status = if status.chars().count() > max_status {
+-        let tail: String = status
+-            .chars()
+-            .rev()
+-            .take(max_status - 3)
+-            .collect::<Vec<_>>()
+-            .into_iter()
+-            .rev()
+-            .collect();
+-        format!("...{tail}")
+-    } else {
+-        status
+-    };
++    let status = truncate(&status, max_status);
+     rows.push(row(Band::Plain, vec![span(1, status, Tone::Later)]));
+     rows.push(rule());
+     let hints = if s.menu.rebind.is_some() {
+@@ -1112,7 +1171,10 @@ fn show(s: &mut State) {
+     let (effect, effect_tone, state_line) = match selected {
+         Some(o) => match (&o.env, o.def.env) {
+             (Some((text, _)), Some(var)) => (
+-                format!("Fixed by {var}={text} in the environment; the file's value is not used."),
++                translated_format(
++                    "Fixed by {0}={1} in the environment; the file's value is not used.",
++                    &[var, text],
++                ),
+                 Tone::Fixed,
+                 if o.def.target == Target::UpscalerScale {
+                     super::ours_status(o.def)
+@@ -1128,11 +1190,11 @@ fn show(s: &mut State) {
+                     Tone::Later
+                 };
+                 let running = if o.wanted != o.running && !matches!(when, When::Now | When::Reset) {
+-                    format!("This run: {}.", o.text(o.running))
++                    translated_format("This run: {0}.", &[&o.text(o.running)])
+                 } else {
+                     super::ours_status(o.def)
+                 };
+-                (file::when(when), tone, running)
++                (effect_when_text(when), tone, running)
+             }
+         },
+         None => (String::new(), Tone::Dim, String::new()),
+@@ -1173,6 +1235,7 @@ fn show(s: &mut State) {
+ #[cfg(test)]
+ mod tests {
+     use super::*;
++    use crate::settings::file;
+ 
+     fn open_menu() -> State {
+         State {
+@@ -1192,6 +1255,33 @@ mod tests {
+         s
+     }
+ 
++    #[test]
++    fn simplified_chinese_text_uses_two_columns_and_wraps_by_display_width() {
++        assert_eq!(overlay::text_width("HDR & FX"), 8);
++        assert_eq!(overlay::text_width("汉字，。"), 8);
++
++        let lines = wrap("简体中文显示宽度", 7);
++        assert_eq!(lines, ["简体中", "文显示", "宽度"]);
++        assert!(lines.iter().all(|line| overlay::text_width(line) <= 7));
++    }
++
++    #[test]
++    fn translated_settings_labels_fit_before_the_value_column() {
++        let s = menu_with_options();
++        for opt in &s.opts {
++            assert!(
++                overlay::text_width(translated(opt.def.label)) < usize::from(VALUE_AT - LABEL_AT),
++                "{}",
++                opt.def.label
++            );
++        }
++        assert!(
++            overlay::text_width(translated(when_text(When::Reset).0))
++                <= usize::from(COLUMNS - WHEN_AT),
++            "reset status"
++        );
++    }
++
+     #[test]
+     fn picture_hdr_fx_and_controls_partition_the_visible_picture_settings() {
+         let s = menu_with_options();
+@@ -1239,15 +1329,15 @@ mod tests {
+ 
+     #[test]
+     fn title_tabs_fit_with_room_between_spans_on_every_page() {
+-        let names = ["Picture", "HDR & FX", "Untested", "Controls"];
++        let names = PAGE_NAMES.map(translated);
+         for page in 0..names.len() {
+             let title = title_bar(page);
+             assert_eq!(title.spans.len(), names.len() + 1);
+-            assert_eq!(title.spans[0].text, "Settings");
++            assert_eq!(title.spans[0].text, translated("Settings"));
+             let mut end = 0;
+             for span in &title.spans {
+                 assert!(span.column > end, "{span:?}");
+-                end = span.column + span.text.chars().count() as u16;
++                end = span.column + overlay::text_width(&span.text) as u16;
+                 assert!(end < COLUMNS, "{span:?}");
+             }
+             for (i, name) in names.iter().enumerate() {
+@@ -1787,12 +1877,16 @@ mod tests {
+     fn the_limiter_row_fits_and_follows_the_advisor() {
+         let r = limiter_row();
+         assert_eq!(r.band, Band::Plain);
+-        assert_eq!(r.spans[0].text, "Limiter:");
+-        assert!(1 + r.spans[0].text.len() < usize::from(LIMITER_AT));
++        assert_eq!(r.spans[0].text, translated("Limiter:"));
++        assert!(1 + overlay::text_width(&r.spans[0].text) < usize::from(LIMITER_AT));
+         assert_eq!(r.spans[1].column, LIMITER_AT);
+         // Every summary the advisor makes fits the menu's width.
+         assert!(usize::from(LIMITER_AT) + advisor::SUMMARY_MOST <= usize::from(COLUMNS));
+-        assert!(r.spans[1].text.chars().count() <= advisor::SUMMARY_MOST);
++        assert!(overlay::text_width(&r.spans[1].text) <= advisor::SUMMARY_MOST);
++        assert!(
++            usize::from(r.spans[1].column) + overlay::text_width(&r.spans[1].text)
++                <= usize::from(COLUMNS)
++        );
+         // Drawing records the advisor's generation, so the menu redraws
+         // only when the summary moves.
+         let mut s = open_menu();
+@@ -1831,7 +1925,7 @@ mod tests {
+         let def = s.opts[i].def;
+         assert!(on_page(&s, PICTURE_PAGE).contains(&i));
+         assert!(wrap(def.about, (COLUMNS - 2) as usize).len() <= ABOUT_ROWS);
+-        assert!(def.label.len() < usize::from(VALUE_AT - LABEL_AT));
++        assert!(overlay::text_width(translated(def.label)) < usize::from(VALUE_AT - LABEL_AT));
+         for (profile, label) in [
+             (Console::SeriesX, "default (performance)"),
+             (Console::SeriesS, "default (quality)"),
+@@ -1839,7 +1933,11 @@ mod tests {
+         ] {
+             console::set(profile);
+             assert_eq!(s.opts[i].text(None), label);
+-            assert!(format!("< {label} >").len() < usize::from(WHEN_AT - VALUE_AT));
++            let shown = translated(label);
++            assert!(
++                overlay::text_width(&format!("< {shown} >"))
++                    < usize::from(WHEN_AT - VALUE_AT)
++            );
+             assert_eq!(s.opts[i].text(s.opts[i].wanted), "performance");
+         }
+         console::set(Console::SeriesS);
+@@ -1932,7 +2030,10 @@ mod tests {
+             let about = wrap(def.about, (COLUMNS - 2) as usize);
+             assert!(about.len() <= ABOUT_ROWS, "{key}: {about:?}");
+             assert!(def.about.starts_with("Experimental"), "{key}");
+-            assert!(def.label.chars().count() < usize::from(VALUE_AT - LABEL_AT), "{key}");
++            assert!(
++                overlay::text_width(translated(def.label)) < usize::from(VALUE_AT - LABEL_AT),
++                "{key}"
++            );
+         }
+     }
+ }
+diff --git a/crates/larp-hle/src/settings/menu/fov.rs b/crates/larp-hle/src/settings/menu/fov.rs
+index 09d08d5..cf0cc88 100644
+--- a/crates/larp-hle/src/settings/menu/fov.rs
++++ b/crates/larp-hle/src/settings/menu/fov.rs
+@@ -13,7 +13,11 @@ use crate::settings::{Opt, RUN_OUTPUT, ours};
+ 
+ const START: u16 = VALUE_AT;
+ const END: u16 = WHEN_AT - 3;
+-const RESET: &str = "[Reset]";
++const RESET: &str = "Reset";
++
++fn reset_text() -> String {
++    format!("[{}]", super::translated(RESET))
++}
+ 
+ pub(super) fn row(opt: &Opt, selected: bool, edit: Option<usize>) -> Row {
+     let value = edit.map_or(opt.wanted, pick);
+@@ -35,7 +39,7 @@ pub(super) fn row(opt: &Opt, selected: bool, edit: Option<usize>) -> Row {
+             span(21, opt.text(value), Tone::Value),
+             span(
+                 WHEN_AT,
+-                RESET,
++                reset_text(),
+                 if value.is_some() {
+                     Tone::Text
+                 } else {
+@@ -160,7 +164,8 @@ fn drag(s: &mut State, column: f32, down: bool) -> bool {
+     };
+     let o = slider.option;
+     let (start, end) = (f32::from(START), f32::from(END));
+-    let reset = (f32::from(WHEN_AT)..f32::from(WHEN_AT) + RESET.len() as f32).contains(&column);
++    let reset_width = overlay::text_width(&reset_text()) as f32;
++    let reset = (f32::from(WHEN_AT)..f32::from(WHEN_AT) + reset_width).contains(&column);
+     if !slider.dragging && !reset && !(start..=end).contains(&column) {
+         return false;
+     }
+diff --git a/launcher/src/locales/zh-CN.ts b/launcher/src/locales/zh-CN.ts
+index dd447d1..cbf4e94 100644
+--- a/launcher/src/locales/zh-CN.ts
++++ b/launcher/src/locales/zh-CN.ts
+@@ -1616,5 +1616,216 @@ export default {
+   "You're up to date": "已是最新版本",
+   "Your settings, saves and shader cache are kept.": "设置、存档和着色器缓存都会保留。",
+   "{0} {1} + {0} FG 2×": "{0} {1}模式 + {0} 2× 帧生成",
+-  "{0} · {1} video memory": "{0} · {1} 显存"
++  "{0} · {1} video memory": "{0} · {1} 显存",
++
++  // Native in-game F10 settings menu.
++  "HDR10": "HDR10",
++  "NVIDIA Reflex": "NVIDIA Reflex",
++  "Brightest highlights in HDR, in nits. Set it to your display's peak brightness. The game's default is 1000.": "HDR 高光峰值亮度（尼特）。建议设为显示器的峰值亮度。游戏默认值为 1000。",
++  "How dark the shadows get in HDR. Lower gives deeper blacks. The game's default is 50.": "控制 HDR 阴影的暗度；数值越低，黑位越深。游戏默认值为 50。",
++  "Overall brightness of the picture in HDR. Highlights stay under the peak brightness. The game's default is 50.": "调整 HDR 整体亮度，高光不会超过峰值亮度。游戏默认值为 50。",
++  "Brightness of the HUD, the game's menus and the F9 and F10 overlays in HDR, in nits. The default is 150.": "设置 HDR 下 HUD、游戏菜单及 F9、F10 叠加层的亮度（尼特）。默认值为 150。",
++  "Game Default (TAAU) uses the game's upscaler. At 1920x1080 it renders at 1280x720. Select DLSS, FSR or XeSS to change the render scale.": "“游戏默认（TAAU）”使用游戏自带的超分辨率。输出为 1920×1080 时，游戏以 1280×720 渲染。选择 DLSS、FSR 或 XeSS 可更改渲染分辨率。",
++  "Series S defaults to Quality (1280x720 at 1920x1080), Series X to Performance. Native DLAA on Series S is experimental up to 2560x1440.": "Series S 默认使用“画质”（1920×1080 输出时以 1280×720 渲染），Series X 默认使用“性能”。Series S 的原生 DLAA 仍属实验性，最高支持 2560×1440。",
++  "Off by default. Native Windows + upscaler. Get Runtimes in System. RTX 50 uses NVIDIA-signed NGX. RTX 20/30/40 uses hash-pinned openNR.": "默认关闭。需要原生 Windows 和超分辨率。请在“系统”中获取运行库。RTX 50 使用 NVIDIA 签名的 NGX；RTX 20/30/40 使用经哈希校验的 openNR。",
++  "Sets the model resolution. Lower settings reduce GPU work and fine detail. The display resolution stays the same.": "设置模型分辨率。较低设置可减轻 GPU 负载，但会减少细节；显示分辨率不变。",
++  "Pictures generated between the title's frames: one, two or three to each (2x to 4x; FSR is 2x; XeSS is 2x on NVIDIA/AMD and up to 4x on Intel Arc). Needs DLSS, FSR or XeSS upscaling.": "在游戏渲染帧之间生成 1、2 或 3 帧（2×–4×；FSR 为 2×；XeSS 在 NVIDIA/AMD 上为 2×，Intel Arc 最高 4×）。需要启用 DLSS、FSR 或 XeSS 超分辨率。",
++  "What generates the pictures between the title's frames: NVIDIA DLSS frame generation (Streamline; RTX 40/50 or MFG-Unlocker), AMD FSR (2x on any card), or Intel XeSS (2x on NVIDIA/AMD, 2x-4x on Intel Arc; libxess_fg.dll + libxell.dll in xess\\ beside vodka.exe; takes effect on restart).": "选择游戏帧之间的生成技术：NVIDIA DLSS 帧生成（Streamline；RTX 40/50 或 MFG-Unlocker）、AMD FSR（所有显卡均为 2×）或 Intel XeSS（NVIDIA/AMD 为 2×，Intel Arc 为 2×–4×；将 libxess_fg.dll 和 libxell.dll 放在 vodka.exe 旁的 xess\\ 文件夹中；重启后生效）。",
++  "Experimental. Warps the 3D view to your aim. RTX, nvngx_latewarp.dll and an upscaler. Alone or with DLSS FG, not FSR/XeSS FG. Off by default.": "实验性功能。根据瞄准方向扭曲 3D 画面。需要 RTX、nvngx_latewarp.dll 和一种超分辨率。可单独使用或搭配 DLSS FG；不支持 FSR/XeSS FG。默认关闭。",
++  "Degrees Frame Warp may turn a frame (less in 3rd person, vehicles, low FPS). Above 1.9 leaves NGX's cleanest kernel: more edge smear.": "Frame Warp 可旋转画面的角度（第三人称、载具和低帧率下效果较弱）。超过 1.9° 会使用 NGX 画质较差的内核，增加边缘拖影。",
++  "Scales object and grass detail distances and raises small-object culling below 100% to cut CPU draw calls live.": "实时缩放物体和草地的细节距离，并在低于 100% 时提高小物体剔除阈值，以减少 CPU 绘制调用。",
++  "Scales ambient pedestrian and scenario spawn density live (0% to 150%) to cut CPU AI and draw load (1.0.2.1).": "实时调整路人和场景事件的生成密度（0%–150%），以降低 CPU 的 AI 和绘制负载（仅限 1.0.2.1）。",
++  "Scales road and parked vehicle spawn density live (0% to 150%) to cut CPU simulation and draw load (1.0.2.1).": "实时调整道路车辆和停放车辆的生成密度（0%–150%），以降低 CPU 的模拟和绘制负载（仅限 1.0.2.1）。",
++  "Default follows the launcher. On or Off overrides it immediately. Missions and cutscenes keep their own rain.": "默认跟随启动器设置。开启或关闭会立即覆盖该设置；任务和过场动画仍使用各自的降雨设置。",
++  "Resize the F9 performance overlay and its text. Large sizes shrink to fit the screen.": "调整 F9 性能叠加层及文字的大小。尺寸过大时会自动缩小以适应屏幕。",
++  "Controller only. Below 100%, a full push reduces movement and steering.": "仅限手柄。低于 100% 时，摇杆推到底会降低移动和转向速度。",
++  "Controller only. Quadratic softens small moves and keeps the full push.": "仅限手柄。二次曲线可让小幅输入更平缓，同时保留最大推杆输入。",
++  "Controller only. Below 100%, a full push turns the camera more slowly.": "仅限手柄。低于 100% 时，摇杆推到底会降低镜头转动速度。",
++  "on": "开启",
++  "low": "低",
++  "medium": "中",
++  "high": "高",
++  "ultra": "超高",
++  "auto": "自动",
++  "always": "始终",
++  "linear": "线性",
++  "quadratic": "二次曲线",
++  "windowed": "窗口化",
++  "dlss": "DLSS",
++  "fsr": "FSR",
++  "xess": "XeSS",
++  "native": "原生",
++  "ultra quality": "超高画质",
++  "quality": "画质优先",
++  "balanced": "均衡",
++  "performance": "性能",
++  "ultra performance": "超高性能",
++  "cas": "CAS",
++  "boost": "增强",
++  "2x": "2×",
++  "3x": "3×",
++  "4x": "4×",
++  "Picture": "画面",
++  "HDR & FX": "HDR 与特效",
++  "Untested": "未验证",
++  "now": "立即",
++  "now, resets": "立即生效，需重置",
++  "next start": "下次启动",
++  "environment": "环境变量",
++  "listening": "正在监听",
++  "rebind": "重新绑定",
++  "default": "默认",
++  "press Enter": "按 Enter",
++  "auto (1.5s)": "自动（鼠标按住 1.5 秒）",
++  "Limiter:": "瓶颈：",
++  "Display, performance, upscaling, and world density.": "显示、性能、超分辨率与世界密度。",
++  "HDR, camera, screen effects, and overlay options.": "HDR、镜头、屏幕特效与叠加层选项。",
++  "Read by the title; their effect on this host is not known.": "游戏会读取这些设置，但它们在此环境中的效果尚不明确。",
++  "Controller and Mouse & Keyboard (use Classic for mouse input).": "手柄与键盘鼠标（使用 Classic 可启用鼠标输入）。",
++  "Aim sensitivity": "瞄准灵敏度",
++  "Mouse stick sensitivity": "鼠标摇杆灵敏度",
++  "Invert Y": "反转 Y 轴",
++  "Sprint mode": "冲刺模式",
++  "Keyboard driving": "键盘驾驶",
++  "Vehicle auto-center": "车辆自动回正",
++  "Native PC actions": "PC 原生操作",
++  "Wheel weapon switch": "滚轮切换武器",
++  "Button prompts": "按键提示",
++  "Reset Mouse & Keyboard": "重置键盘与鼠标",
++  "1:1 native mouse sensitivity (rad/count). Hotkeys: [ / ] adjust live.": "1:1 原生鼠标灵敏度（弧度/计数）。快捷键 [ / ] 可实时调整。",
++  "Mouse-to-right-stick speed (used on weapon wheel and Alt RightStickMouse).": "鼠标映射到右摇杆的速度（用于武器轮盘及 Alt + RightStickMouse）。",
++  "Invert vertical 1:1 mouse aiming.": "反转 1:1 鼠标瞄准的垂直方向。",
++  "Optional Auto-Sprint mode: tap (auto-tap A), holda (hold A), click/hold (LS for Standard FPS).": "可选的自动冲刺模式：tap（自动点按 A）、holda（按住 A）、click/hold（LS，Standard FPS 布局）。",
++  "W/S gas/brake or throttle, Shift/Ctrl lean or pitch, Space handbrake/boat jump, Q/E yaw, G gear. F5 toggles.": "W/S 控制油门/刹车，Shift/Ctrl 控制侧倾/俯仰，Space 控制手刹/船只跳跃，Q/E 控制偏航，G 控制起落架。F5 切换。",
++  "Vehicle follow camera: auto (1.5s mouse hold), off (never), or on (stock). F8 cycles live.": "车辆跟随镜头：自动（鼠标按住 1.5 秒）、关闭（从不）或开启（原版行为）。F8 可实时切换。",
++  "Direct PC native controls: wheel weapon switch, H headlights, G quick-throw, X shoulder, Ctrl dive, RMB car aim.": "PC 原生操作：滚轮切换武器、H 开关车灯、G 快速投掷、X 切换肩位、Ctrl 潜水、鼠标右键进行车内瞄准。",
++  "Scroll wheel cycles weapons on foot and items inside Weapon Wheel (Map zoom and Menus unaffected).": "步行时滚动滚轮可切换武器；打开武器轮盘时可切换物品（不影响地图缩放和菜单操作）。",
++  "Adapt on-foot keys to the controller layout. Turn off to send the buttons you mapped.": "让步行按键匹配游戏内手柄布局。关闭后直接发送你绑定的按钮。",
++  "On-screen icon style: auto (PC key caps with bindings.ini), keys, xbox, or playstation.": "屏幕按键图标样式：auto（按 bindings.ini 显示 PC 按键帽）、keys、xbox 或 playstation。",
++  "Restore all default Mouse & Keyboard settings and bindings in bindings.ini.": "将所有键盘与鼠标设置及 bindings.ini 按键绑定恢复为默认值。",
++  "Press key...": "请按任意键…",
++  "[ Press key... ]": "[请按任意键…]",
++  "< {value} >": "< {value} >",
++  "Rebind cancelled.": "已取消重新绑定。",
++  "Could not save settings.ini. Check file access and try again.": "无法保存 settings.ini。请检查文件访问权限后重试。",
++  "No hooks for this build: the title's settings are not changed.": "当前游戏版本不支持相关钩子；游戏设置未更改。",
++  "Saved to settings.ini. Applies during gameplay. Menus always use the original stick response.": "已保存到 settings.ini。游戏运行时生效；菜单始终沿用原始摇杆响应。",
++  "Press any keyboard key or Mouse1..Mouse5 to bind. Esc cancels; Delete clears.": "按任意键或 Mouse1..Mouse5 进行绑定。Esc 取消；Delete 清除。",
++  "Default: {0}. Applies immediately and saves to bindings.ini.": "默认按键：{0}。更改立即生效，并保存到 bindings.ini。",
++  "Applies immediately and saves to bindings.ini. Hotkeys: F5 on-foot, F6 cursor, F8 auto-center, [/] sens.": "更改立即生效并保存到 bindings.ini。快捷键：F5 步行模式，F6 鼠标指针锁定，F8 自动回正，[ / ] 调整灵敏度。",
++  "File: {0}": "文件：{0}",
++  "Inactive: Mouse & Keyboard disabled (LARP_MNK=0, Enabled=0, or invalid bindings.ini).": "未启用：键盘与鼠标输入已关闭（LARP_MNK=0、Enabled=0，或 bindings.ini 无效）。",
++  "Press key or Mouse1-5   Esc cancel   Delete clear": "按任意键或 Mouse1-5 绑定　Esc 取消　Delete 清除",
++  "Left/Right choose   A/Enter set   B/Esc cancel": "←/→ 选择　A/Enter 确认　B/Esc 取消",
++  "Up/Down move  Left/Right tab  Enter edit/rebind  Esc close  F10 hide": "↑/↓ 移动　←/→ 切换标签　Enter 编辑/重新绑定　Esc 关闭　F10 隐藏",
++  "Left/Right adjust   Down reset   A/Enter save   B/Esc cancel": "←/→ 调整　↓ 重置　A/Enter 保存　B/Esc 取消",
++  "Up/Down move   Left/Right page   A/Enter change   B/Esc close   F10 hide": "↑/↓ 移动　←/→ 切换页面　A/Enter 修改　B/Esc 关闭　F10 隐藏",
++  "Fixed by {0} in the environment: not changed here.": "已由环境变量 {0} 固定，此处无法更改。",
++  "Fixed by {0}={1} in the environment; the file's value is not used.": "此选项由环境变量 {0}={1} 固定；不会读取文件中的值。",
++  "This run: {0}.": "本次运行：{0}。",
++  "Cleared {0} (saved {1}).": "已清除 {0}（已保存到 {1}）。",
++  "Cleared {0}, could not save ({1}).": "已清除 {0}，但保存失败（{1}）。",
++  "Bound {0} -> {1} ({2}).": "已将 {0} 绑定到 {1}（已保存到 {2}）。",
++  "Could not bind {0} -> {1} ({2}).": "无法将 {0} 绑定到 {1}（{2}）。",
++  "Could not save bindings.ini ({0}).": "无法保存 bindings.ini（{0}）。",
++  "Mouse & Keyboard inactive (check Enabled=1 or bindings.ini syntax).": "键盘与鼠标输入未启用（请检查 Enabled=1 或 bindings.ini 格式）。",
++  "Reset controls to defaults ({0}).": "已将控制项恢复为默认值（{0}）。",
++  "Could not reset bindings.ini ({0}).": "无法重置 bindings.ini（{0}）。",
++  "AimSensitivity -> {0} ({1})": "瞄准灵敏度：{0}（已保存到 {1}）",
++  "Sensitivity -> {0} ({1})": "摇杆灵敏度：{0}（已保存到 {1}）",
++  "InvertY -> {0} ({1})": "反转 Y 轴：{0}（已保存到 {1}）",
++  "SprintMode -> {0} ({1})": "冲刺模式：{0}（已保存到 {1}）",
++  "KeyboardDriving -> {0} ({1})": "键盘驾驶：{0}（已保存到 {1}）",
++  "VehicleAutoCenter -> {0} ({1})": "车辆自动回正：{0}（已保存到 {1}）",
++  "NativeActions -> {0} ({1})": "PC 原生操作：{0}（已保存到 {1}）",
++  "WheelWeaponSwitch -> {0} ({1})": "滚轮切换武器：{0}（已保存到 {1}）",
++  "AutoPadLayout -> {0} ({1})": "自动手柄布局：{0}（已保存到 {1}）",
++  "Prompts -> {0} (next start, {1})": "按键提示：{0}（下次启动生效，已保存到 {1}）",
++  "(unbound)": "（未绑定）",
++  "(off)": "（未启用）",
++  "none": "未绑定",
++  "keys": "键盘按键",
++  "xbox": "Xbox",
++  "playstation": "PlayStation",
++  "click": "单击 LS",
++  "hold": "按住 LS",
++  "tap": "自动点按 A",
++  "holda": "按住 A",
++  "Move / Gas (LS Up)": "移动/油门（LS 上）",
++  "Move forward on foot, accelerate in vehicles when KeyboardDriving=1.": "步行时向前移动；KeyboardDriving=1 时在载具中加速。",
++  "Back / Brake (LS Down)": "后退/刹车（LS 下）",
++  "Move backward on foot, brake/reverse in vehicles when KeyboardDriving=1.": "步行时后退；KeyboardDriving=1 时在载具中刹车或倒车。",
++  "Strafe / Steer Left": "横移/向左转向",
++  "Left stick left.": "左摇杆向左。",
++  "Strafe / Steer Right": "横移/向右转向",
++  "Left stick right.": "左摇杆向右。",
++  "Auto-Sprint (Optional)": "自动冲刺（可选）",
++  "Optional dedicated sprint key while moving (uses SprintMode: tap/holda/click/hold). Default none since A = Shift, Enter.": "移动时可选的专用冲刺键（使用 SprintMode：tap/holda/click/hold）。默认未绑定，因为 A 默认占用 Shift 和 Enter。",
++  "Shoot / Right Trigger": "射击/右扳机（RT）",
++  "Hold O for half RT. Add Alt (RightStickMouse) outside paired prompts or in vehicles. Top-row 9/0 lower/raise. Release O to reset. Free keys only.": "按住 O 可触发半程 RT。在成对提示以外或载具中，配合 Alt（RightStickMouse）使用。数字行 9/0 可调整输入；松开 O 可重置。仅可绑定未占用的按键。",
++  "Aim / Left Trigger": "瞄准/左扳机（LT）",
++  "Hold U for half LT. Add Alt (RightStickMouse) outside paired prompts or in vehicles. Top-row 7/8 lower/raise. Release U to reset. Free keys only.": "按住 U 可触发半程 LT。在成对提示以外或载具中，配合 Alt（RightStickMouse）使用。数字行 7/8 可调整输入；松开 U 可重置。仅可绑定未占用的按键。",
++  "Sprint / Confirm (A)": "冲刺/确认（A）",
++  "Xbox A button: sprint/run, swim faster, confirm in menus (Shift + Enter by default).": "Xbox A 键：冲刺/奔跑、加速游泳、菜单确认（默认绑定 Shift + Enter）。",
++  "Reload / Cancel (B)": "装填/取消（B）",
++  "Xbox B button (reload, cancel/back).": "Xbox B 键（装填、取消/返回）。",
++  "Jump / Melee (X)": "跳跃/近战（X）",
++  "Xbox X button (jump, climb, boat jump, Auto Drive, Camera 1/2/3 on Hold Down, drive-by weapon switch).": "Xbox X 键（跳跃、攀爬、船只跳跃、自动驾驶；按住下方向键切换镜头 1/2/3；驾车射击时切换武器）。",
++  "Enter / Exit Vehicle (Y)": "进入/离开载具（Y）",
++  "Xbox Y button.": "Xbox Y 键。",
++  "Weapon Wheel / Loadout (LB)": "武器轮盘/装备（LB）",
++  "Xbox Left Bumper.": "Xbox 左肩键。",
++  "Cover / Car Fire (RB)": "掩护/车内射击（RB）",
++  "Xbox Right Bumper.": "Xbox 右肩键。",
++  "Crouch / Gear (LS)": "蹲伏/起落架（LS）",
++  "Crouch on foot. Driving uses Shift/Ctrl to lean. In flight dedicated pitch keys take priority.": "步行时蹲伏。驾驶时 Shift/Ctrl 用于侧倾；飞行时优先使用专用俯仰键。",
++  "Look Behind (RS)": "向后看（RS）",
++  "Xbox Right Stick click.": "Xbox 右摇杆按下。",
++  "Focus / Special (LS+RS)": "专注/特殊动作（LS+RS）",
++  "1-button LS + RS press simultaneously.": "同时按下 LS 和 RS。",
++  "Pause / Menu (Start)": "暂停/菜单（Start）",
++  "Open pause menu.": "打开暂停菜单。",
++  "D-Pad Up (Phone)": "方向键上/手机",
++  "D-Pad Up / Cellphone.": "方向键上/手机。",
++  "D-Pad Right / Interact": "方向键右/互动",
++  "D-Pad Right / Context Interact / Partner Menu.": "方向键右/情境互动/搭档菜单。",
++  "D-Pad Left / Vehicle Menu.": "方向键左/载具菜单。",
++  "Sound the horn while driving. Ctrl and Shift are reserved for leaning by default.": "驾驶时鸣笛。默认情况下 Ctrl 和 Shift 用于侧倾。",
++  "Driving Handbrake (A)": "驾驶手刹（A）",
++  "Land-vehicle handbrake when KeyboardDriving=1 (boats keep Space=X to jump).": "KeyboardDriving=1 时用于陆地载具手刹（船只仍用 Space=X 跳跃）。",
++  "Aircraft Yaw Left (X)": "飞机向左偏航（X）",
++  "Yaw left in aircraft when KeyboardDriving=1 (Space fires RB when Q is yaw).": "KeyboardDriving=1 时控制飞机向左偏航（Q 用于偏航时，Space 控制 RB 开火）。",
++  "Aircraft Yaw Right (B)": "飞机向右偏航（B）",
++  "Yaw right in aircraft when KeyboardDriving=1 (default E; Delete disables).": "KeyboardDriving=1 时控制飞机向右偏航（默认 E；Delete 可禁用）。",
++  "Aircraft Landing Gear (LS)": "飞机起落架（LS）",
++  "Vehicle Headlights (Native)": "车辆原生车灯",
++  "Native PC headlights toggle in cars without ducking (requires NativeActions=1).": "无需下车即可切换车灯的 PC 原生操作（需要 NativeActions=1）。",
++  "Native PC quick-throw while aiming and detonate explosives (requires NativeActions=1).": "瞄准时快速投掷并引爆炸药的 PC 原生操作（需要 NativeActions=1）。",
++  "Switch Shoulder (Aiming)": "瞄准时切换肩位",
++  "Native PC camera shoulder swap while aiming on foot without jumping (requires NativeActions=1).": "步行瞄准时切换镜头肩位，不会触发跳跃（需要 NativeActions=1）。",
++  "Swim Dive (Native)": "原生潜水",
++  "Native PC underwater dive key while swimming (requires NativeActions=1).": "游泳时的 PC 原生水下潜水按键（需要 NativeActions=1）。",
++  "Vehicle Drive-By Aim": "载具驾车射击瞄准",
++  "Native PC car/boat drive-by aim without braking or opening Weapon Wheel (requires NativeActions=1).": "无需刹车或打开武器轮盘即可在汽车/船只中瞄准射击的 PC 原生操作（需要 NativeActions=1）。",
++  "Mouse -> Right Stick": "鼠标 → 右摇杆",
++  "Hold under NativeAim=1 for a steady 360-degree Right Stick with mouse (hotwiring/lockpicking/fishing).": "NativeAim=1 时按住此键，可用鼠标稳定控制 360 度右摇杆（热接线/撬锁/钓鱼）。",
++  "Right Stick Up (Minigame)": "右摇杆上（小游戏）",
++  "Keyboard Right Stick up fallback. Hold the mouse right-stick modifier (default Alt) for full WASD in vehicles.": "键盘右摇杆向上的备用按键。在载具中按住鼠标右摇杆修饰键（默认 Alt），即可使用完整 WASD 操作。",
++  "Right Stick Down (Minigame)": "右摇杆下（小游戏）",
++  "Keyboard Right Stick down fallback (hotwiring/lockpicking).": "键盘右摇杆向下的备用按键（热接线/撬锁）。",
++  "Right Stick Left (Minigame)": "右摇杆左（小游戏）",
++  "Keyboard Right Stick left fallback (hotwiring/lockpicking).": "键盘右摇杆向左的备用按键（热接线/撬锁）。",
++  "Right Stick Right (Minigame)": "右摇杆右（小游戏）",
++  "Keyboard Right Stick right fallback (hotwiring/lockpicking).": "键盘右摇杆向右的备用按键（热接线/撬锁）。",
++  "Takes effect at once.": "立即生效。",
++  "Takes effect at once: the title makes its renderer's resources again.": "立即生效：游戏会重新创建渲染器资源。",
++  "Takes effect at the next start ({0}).": "下次启动时生效（{0}）。",
++  "the title makes its window and back buffers at this size once, at start": "游戏只会在启动时按此尺寸创建窗口和后台缓冲区。",
++  "the title queries HDR capability once at startup": "游戏只会在启动时查询 HDR 功能支持情况。",
++  "the title's shaders are translated with it once, at start": "游戏只会在启动时按此设置转换着色器。",
++  "the title's code is patched for it once, before it runs": "游戏运行前只会按此设置对代码打补丁。",
++  "a crash was reported after changing reflections during play": "有报告称，在游戏运行中更改反射设置后发生过崩溃。",
++  "No effect while HDR10 is inactive.": "HDR10 未启用时，此设置不会生效。",
++  "Rain Fix unavailable. Requires the weather hook for build 1.0.2.1.": "Rain Fix 不可用。需要游戏版本 1.0.2.1 的天气钩子。",
++  "Stick response inactive on this build. Your choices are saved.": "当前版本不支持摇杆响应修改；已保存所选设置。",
+ } satisfies Record<string, string>

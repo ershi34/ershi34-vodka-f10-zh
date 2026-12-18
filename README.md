@@ -1,30 +1,33 @@
-# MFG-Unlocker F10 简体中文设置
+# VODKA v0.7.7 F10 简体中文汉化
 
-截图中的 F10 菜单由 `MFGUnlocker.dll` 提供。MFG-Unlocker 官方源码已包含简体中文翻译。本仓库中的 `patches/f10-zh.patch` 和 `build.ps1` 用于修改 VODKA 0.5.5 自身的 F10 设置菜单，不会改变 MFG-Unlocker 菜单。
+本仓库提供 VODKA v0.7.7 的 F10 设置菜单简体中文汉化，以及启动器 zh-CN 本地化，共 7 个源码文件。补丁基于上游 skuza-oss/vodka 提交 6a4f304a73eb96a7ba3504a956ec93f4d6527614。
 
-## 启用简体中文
+旧版 VODKA 0.5.5 补丁仍保留在仓库中，供旧版本构建使用。
 
-1. 退出游戏。
-2. 在游戏可执行文件所在目录打开 `RTX40MFG-UI.ini`，在已有的 `[Overlay]` 段加入或修改：
+## 下载与安装
 
-   ```ini
-   [Overlay]
-   Language=zh-CN
-   ```
+从 [v0.7.7 Release](https://github.com/ershi34/ershi34-vodka-f10-zh/releases/tag/v0.7.7) 下载 vodka-f10-zh-CN.exe。先备份 VODKA 安装目录里的原始 vodka.exe，再将下载的文件放入该目录并命名为 vodka.exe。
 
-   如果文件中已有 `[Overlay]` 段，请直接在该段添加 `Language=zh-CN`，不要重复创建段落。
+文件 SHA-256：996eeec1513ce04b707b01dcfc2047e33a8e2a943ac3ea0f9160d40664759778
 
-3. 保存文件并重新启动游戏。用 MFG-Unlocker 当前绑定的快捷键打开菜单（默认是 **Backspace**；如果你已设为 F10，就按 F10）。菜单语言也可以在菜单页脚选择。
+## 从源码构建
 
-要让菜单跟随 Windows 显示语言，将 `[Overlay]` 段中的设置改为：
+需要 Windows、Rust 1.98.1、x86_64-pc-windows-msvc target 和 Visual Studio Windows Build Tools（含 MSVC C++ build tools 与 Windows SDK）。在干净的上游 6a4f304 源码副本中运行：
 
-```ini
-Language=auto
-```
+    .\build.ps1 -SourceDir C:\path\to\vodka
 
-## 官方资料
+脚本应用补丁并运行指定的 Cargo release 构建，产物为 SourceDir\target\x86_64-pc-windows-msvc\release\vodka.exe。构建使用 RUSTFLAGS=-C target-cpu=x86-64-v3、fat LTO 和 1 个 codegen unit。
 
-- [语言设置说明](https://github.com/dashdogy/MFG-Unlocker/blob/main/source/native/locale/README.md)
-- [简体中文翻译文件](https://github.com/dashdogy/MFG-Unlocker/blob/main/source/native/locale/zh-CN.po)
+## 补丁文件
 
-本仓库只记录设置方法并保留 VODKA 源码补丁，不分发 MFG-Unlocker DLL 或游戏文件。请遵守上游项目和第三方组件的许可证。
+补丁覆盖以下 7 个文件：
+
+- crates/larp-gpu/Cargo.toml
+- crates/larp-gpu/src/overlay.rs
+- crates/larp-gpu/src/overlay/font.rs
+- crates/larp-hle/build.rs
+- crates/larp-hle/src/settings/menu.rs
+- crates/larp-hle/src/settings/menu/fov.rs
+- launcher/src/locales/zh-CN.ts
+
+完整补丁：patches/f10-zh-v0.7.7.patch

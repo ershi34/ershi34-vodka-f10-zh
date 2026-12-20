@@ -1,0 +1,958 @@
+diff --git a/crates/larp-hle/build.rs b/crates/larp-hle/build.rs
+new file mode 100644
+index 0000000..c65a1ef
+--- /dev/null
++++ b/crates/larp-hle/build.rs
+@@ -0,0 +1,104 @@
++use std::collections::BTreeMap;
++use std::env;
++use std::fmt::Write as _;
++use std::fs;
++use std::path::PathBuf;
++
++fn main() {
++    let root = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").expect("manifest directory"));
++    let source = root.join("../../launcher/src/locales/zh-CN.ts");
++    println!("cargo:rerun-if-changed={}", source.display());
++    let text = fs::read_to_string(&source).expect("read Simplified Chinese locale");
++    let entries = parse(&text).expect("parse Simplified Chinese locale");
++    let mut generated = String::from("const TRANSLATIONS: &[(&str, &str)] = &[\n");
++    for (english, chinese) in entries {
++        writeln!(generated, "    ({english:?}, {chinese:?}),").expect("write locale entry");
++    }
++    generated.push_str(
++        "];\n\npub(super) fn lookup(text: &str) -> Option<&'static str> {\n    TRANSLATIONS\n        .binary_search_by(|(english, _)| (*english).cmp(text))\n        .ok()\n        .map(|index| TRANSLATIONS[index].1)\n}\n",
++    );
++    let output = PathBuf::from(env::var_os("OUT_DIR").expect("build output directory")).join("zh_cn.rs");
++    fs::write(output, generated).expect("write embedded Simplified Chinese locale");
++}
++
++fn parse(text: &str) -> Result<BTreeMap<String, String>, String> {
++    let mut entries = BTreeMap::new();
++    for (number, line) in text.lines().enumerate() {
++        let line = line.trim();
++        if !line.starts_with('"') {
++            continue;
++        }
++        let (english, tail) = quoted(line).map_err(|error| format!("line {}: {error}", number + 1))?;
++        let Some(tail) = tail.trim_start().strip_prefix(':') else {
++            continue;
++        };
++        let (chinese, tail) = quoted(tail.trim_start()).map_err(|error| format!("line {}: {error}", number + 1))?;
++        if !tail.trim().trim_end_matches(',').trim().is_empty() {
++            continue;
++        }
++        entries.entry(english).or_insert(chinese);
++    }
++    if entries.is_empty() {
++        return Err("no translations found".to_owned());
++    }
++    Ok(entries)
++}
++
++fn quoted(text: &str) -> Result<(String, &str), String> {
++    let bytes = text.as_bytes();
++    if bytes.first() != Some(&b'"') {
++        return Err("expected quoted string".to_owned());
++    }
++    let mut value = String::new();
++    let mut at = 1;
++    while at < bytes.len() {
++        match bytes[at] {
++            b'"' => return Ok((value, &text[at + 1..])),
++            b'\\' => {
++                at += 1;
++                let escaped = *bytes.get(at).ok_or_else(|| "unfinished escape".to_owned())?;
++                match escaped {
++                    b'"' => value.push('"'),
++                    b'\\' => value.push('\\'),
++                    b'/' => value.push('/'),
++                    b'b' => value.push('\u{0008}'),
++                    b'f' => value.push('\u{000C}'),
++                    b'n' => value.push('\n'),
++                    b'r' => value.push('\r'),
++                    b't' => value.push('\t'),
++                    b'u' => {
++                        let first = hex_unit(text, at + 1)?;
++                        at += 4;
++                        let scalar = if (0xD800..=0xDBFF).contains(&first) {
++                            if !text.get(at + 1..at + 3).is_some_and(|next| next == "\\u") {
++                                return Err("unpaired high surrogate".to_owned());
++                            }
++                            let second = hex_unit(text, at + 3)?;
++                            if !(0xDC00..=0xDFFF).contains(&second) {
++                                return Err("invalid surrogate pair".to_owned());
++                            }
++                            at += 6;
++                            0x10000 + ((u32::from(first) - 0xD800) << 10) + (u32::from(second) - 0xDC00)
++                        } else {
++                            u32::from(first)
++                        };
++                        value.push(char::from_u32(scalar).ok_or_else(|| "invalid Unicode escape".to_owned())?);
++                    }
++                    _ => return Err(format!("unsupported escape \\{}", char::from(escaped))),
++                }
++                at += 1;
++            }
++            _ => {
++                let character = text[at..].chars().next().ok_or_else(|| "invalid UTF-8 boundary".to_owned())?;
++                value.push(character);
++                at += character.len_utf8();
++            }
++        }
++    }
++    Err("unterminated string".to_owned())
++}
++
++fn hex_unit(text: &str, at: usize) -> Result<u16, String> {
++    u16::from_str_radix(text.get(at..at + 4).ok_or_else(|| "short Unicode escape".to_owned())?, 16)
++        .map_err(|_| "invalid Unicode escape".to_owned())
++}
+diff --git a/crates/larp-hle/src/settings/menu.rs b/crates/larp-hle/src/settings/menu.rs
+index 17abe62..c59ab70 100644
+--- a/crates/larp-hle/src/settings/menu.rs
++++ b/crates/larp-hle/src/settings/menu.rs
+@@ -9,6 +9,7 @@ mod input;
+ mod mouse;
+ pub(crate) mod pointer;
+ mod view;
++mod zh_cn;
+ 
+ #[cfg(test)]
+ mod tests;
+diff --git a/crates/larp-hle/src/settings/menu/view.rs b/crates/larp-hle/src/settings/menu/view.rs
+index 7c5fde0..d5c58cc 100644
+--- a/crates/larp-hle/src/settings/menu/view.rs
++++ b/crates/larp-hle/src/settings/menu/view.rs
+@@ -78,6 +78,7 @@ pub(super) fn build(s: &mut State) -> SettingsView {
+         hover: s.menu.hover,
+         rows,
+     };
++    zh_cn::translate_view(&mut view);
+     view.scroll = view.scroll.min(view.scroll_most());
+     if std::mem::take(&mut s.menu.reveal) && item.is_some() {
+         view.scroll = view.scroll_to(selected);
+diff --git a/crates/larp-hle/src/settings/menu/zh_cn.rs b/crates/larp-hle/src/settings/menu/zh_cn.rs
+new file mode 100644
+index 0000000..50902e5
+--- /dev/null
++++ b/crates/larp-hle/src/settings/menu/zh_cn.rs
+@@ -0,0 +1,599 @@
++//! Simplified Chinese localization for the F10 in-game settings overlay.
++
++mod launcher_locale {
++    include!(concat!(env!("OUT_DIR"), "/zh_cn.rs"));
++}
++
++use larp_overlay::settings::{Control, Row, SettingsView};
++
++fn exact(text: &str) -> Option<&'static str> {
++    let custom = match text {
++        // Tabs
++        "Graphics" => "图形",
++        "Display" => "显示",
++        "Controls" => "控制",
++        "Key bindings" => "按键绑定",
++        "Advanced" => "高级",
++
++        // Footer key hints
++        "Move" => "移动",
++        "Change" => "调整",
++        "Next tab" => "切换标签",
++        "Hide" => "隐藏",
++        "Cancel" => "取消",
++        "Clear" => "清除",
++
++        // Tags, facts, common labels
++        "Game" => "游戏默认",
++        "Environment" => "环境变量",
++        "Next start" => "下次启动生效",
++        "Now" => "立即生效",
++        "Now, the picture resets once" => "立即生效（画面会重置一次）",
++        "Applies" => "生效时机",
++        "Default" => "默认值",
++        "Press again to reset" => "再次点击以重置",
++        "Press a key" => "请按键...",
++        "Unbound" => "未绑定",
++        "Press a key or Mouse1 to Mouse5." => "请按下键盘按键或鼠标 1–5 键。",
++        "This game build cannot apply this setting." => "当前游戏版本无法应用此设置。",
++        "Frame generation is not running." => "帧生成当前未运行。",
++        "Rebind cancelled." => "已取消改键。",
++        "Key bound." => "按键已绑定。",
++        "Binding cleared." => "按键绑定已清除。",
++        "Mouse and keyboard reset." => "键鼠设置已恢复默认。",
++        "Could not save settings.ini. Check file access and try again." => "无法保存 settings.ini，请检查文件权限后重试。",
++        "Could not save the change to bindings.ini." => "无法将更改保存到 bindings.ini。",
++        "Keyboard and mouse controls are off." => "键鼠控制当前已关闭。",
++        "The environment fixes this value." => "此值由环境变量锁定。",
++
++        // Group headings & notes
++        "Smoothness and response" => "流畅度与响应",
++        "Driving" => "驾驶",
++        "On foot" => "步行",
++        "Combat" => "战斗",
++        "Vehicles" => "载具",
++        "Aircraft" => "飞行器",
++        "Minigames" => "小游戏",
++        "Defaults" => "默认设置",
++        "Console settings that were never tested on PC. Some do nothing, and some can break the picture." => {
++            "未在 PC 上测试过的主机参数。部分无效果，部分可能导致画面异常。"
++        }
++
++        // Choices & values
++        "1 level down" => "降低 1 级",
++        "2 levels down" => "降低 2 级",
++        "Ultra quality" => "超高质量",
++        "Ultra performance" => "超高性能",
++        "Quality" => "质量",
++        "Balanced" => "平衡",
++        "Performance" => "性能",
++        "Native" => "原生",
++        "Auto" => "自动",
++        "On" => "开",
++        "Off" => "关",
++        "Full" => "完整",
++        "Low" => "低",
++        "Medium" => "中",
++        "High" => "高",
++        "Ultra" => "超高",
++        "Very high" => "极高",
++        "Very low" => "极低",
++        "None" => "无",
++        "Top left" => "左上角",
++        "Top right" => "右上角",
++        "Bottom left" => "左下角",
++        "Bottom right" => "右下角",
++        "Tap" => "点按",
++        "Click" => "单击",
++        "Hold" => "长按",
++        "Keys" => "键鼠",
++        "Original" => "原生",
++        "Borderless" => "无边框窗口",
++        "Windowed" => "窗口化",
++        "Fullscreen" => "全屏",
++        "Always" => "始终",
++        "On + Boost" => "开 + 增强",
++        "DLSS where the card has it, else FSR" => "支持时使用 DLSS，否则使用 FSR",
++
++        // Panel / overlay settings
++        "Performance overlay position" => "性能浮层位置",
++        "Choose which corner of the screen shows F9." => "选择 F9 性能浮层显示在屏幕的哪个角落。",
++        "Settings menu size" => "设置菜单大小",
++        "Resize the F10 menu and its text. The menu stays centered." => "调整 F10 菜单及文字的缩放比例，菜单始终居中显示。",
++        "Overlay opacity" => "浮层不透明度",
++        "Lower values show more of the game behind F9, F10 and notices. Text stays solid." => {
++            "数值越低，F9、F10 和提示背景越透明；文字始终保持清晰不透明。"
++        }
++        "Size of the F9 overlay. Large sizes shrink to fit your screen." => "调整 F9 性能浮层的大小，过大时会自动缩放到适合屏幕。",
++        "Auto warns you when VRAM, memory or shader compilation lowers your FPS. Always shows what is holding your FPS back at the top of the screen." => {
++            "自动：仅在显存、内存或着色器编译拖低帧率时提醒。始终：在屏幕顶部持续显示当前帧率瓶颈。"
++        }
++
++        // Graphics descriptions & labels
++        "Rebuilds a sharp image from fewer pixels. TAAU is the game's own upscaler. DLSS needs an RTX GPU." => {
++            "用更少像素重建清晰画面。TAAU 为游戏自带超分，DLSS 需要 RTX 显卡。"
++        }
++        "Lower modes render fewer pixels for more FPS. Native renders at full resolution." => {
++            "更低档位以更低内部分辨率渲染换取更高帧率；原生档以完整分辨率渲染。"
++        }
++        "Raise it for crisper detail. Too high adds bright halos around edges." => {
++            "提高数值可让细节更锐利，过高会在边缘产生亮边光晕。"
++        }
++        "RCAS and NIS work with DLSS and FSR. CAS needs DLSS." => "RCAS 和 NIS 支持 DLSS 与 FSR；CAS 需要 DLSS。",
++        "Uses DLSS to clean up noise in ray-traced reflections and shadows. Uses more VRAM." => {
++            "使用 DLSS 降噪优化光追反射与阴影，会增加显存占用。"
++        }
++        "Adds frames for smoother motion. Needs DLSS, FSR or XeSS upscaling. It adds input delay, so turn it on when the game already runs at 40 FPS or more." => {
++            "插入生成帧以提升画面流畅度，需要开启 DLSS、FSR 或 XeSS 超分。会增加少量输入延迟，建议基础帧率达到 40 FPS 以上时开启。"
++        }
++        "DLSS works on RTX 40 and 50. On RTX 20 and 30 it needs Unlock frame generation or DLSS INT8 in the launcher. FSR and XeSS give 2x on NVIDIA and AMD GPUs. XeSS applies after a restart." => {
++            "DLSS 原生支持 RTX 40/50 系；RTX 20/30 系需在启动器开启解锁帧生成或 DLSS INT8。FSR 与 XeSS 在 N/A 卡上提供 2x，XeSS 需重启生效。"
++        }
++        "Makes the game react faster to your input. Boost also keeps the GPU clock high, which uses more power." => {
++            "降低操作输入延迟。“增强”模式还会保持较高显卡频率，功耗略增。"
++        }
++        "Experimental. Shifts each frame to your latest aim. Needs an RTX GPU and an upscaler. Works with DLSS frame generation or with frame generation off." => {
++            "实验功能：根据最新视角微调每一帧以降低延迟，需要 RTX 显卡与超分，兼容 DLSS 帧生成或关闭帧生成。"
++        }
++        "Lower this first if you run out of VRAM. Each step down halves the resolution of streamed textures." => {
++            "显存不足时优先降低此项，每降一档都会将流式纹理分辨率减半。"
++        }
++        "How far away objects and grass keep their detail. Below 100%, the game also hides more small objects." => {
++            "控制物体与草地保持细节的距离；低于 100% 时会隐藏更多远景小物件。"
++        }
++        "Fewer pedestrians take load off the CPU in busy areas." => "减少行人数量可降低繁华区域的 CPU 负担。",
++        "Fewer moving and parked vehicles take load off the CPU in busy areas." => "减少行驶与停放车辆可降低繁华区域的 CPU 负担。",
++        "Blurs fast movement." => "对高速运动画面施加动态模糊。",
++        "Blurs whatever is outside the camera's focus, mostly in cutscenes." => "虚化镜头焦点外的画面，主要用于过场动画。",
++        "Darkens the borders of the picture. If the edges look blocky with this off, turn it back on." => {
++            "轻微压暗画面四周边缘；关闭后若边缘出现块状伪影请重新开启。"
++        }
++        "Brings back missing rain in free roam. Missions and cutscenes keep their own rain." => {
++            "修复自由漫游模式下缺失的雨天效果，任务与过场保留原有天气。"
++        }
++        "DLSS 5 lighting for RTX GPUs. Needs Windows and an upscaler. Uses a lot of GPU power and VRAM. Download the runtimes on the launcher's System page first." => {
++            "RTX 显卡专属 DLSS 5 神经光照渲染，需 Windows 与超分，显存和算力开销很大，需先在启动器“系统”页下载运行库。"
++        }
++        "Lower values reduce GPU work and soften fine detail. Your display resolution stays the same." => {
++            "降低渲染比例可减轻显卡压力但会略微柔化细节，输出显示分辨率不变。"
++        }
++        "Alt+Enter switches between them while you play." => "游戏中也可按 Alt+Enter 切换窗口/无边框模式。",
++        "The game sets this once when it starts. Change it in the launcher before you play." => {
++            "游戏仅在启动时读取一次分辨率，请在启动器中提前修改。"
++        }
++        "A steady lower limit can feel smoother than a higher frame rate that jumps around." => {
++            "稳定的较低帧率上限往往比大幅波动的高帧率更顺滑。"
++        }
++        "Higher values look darker." => "数值越高画面越暗。",
++        "Turn on HDR in the Windows display settings first." => "请先在 Windows 显示设置中开启 HDR。",
++        "Set this to your display's maximum brightness. Too high can turn highlights plain white." => {
++            "请设为显示器的峰值亮度，设得过高会导致高光过曝发白。"
++        }
++        "Overall brightness in HDR." => "调节 HDR 模式下的整体画面亮度。",
++        "Lower it for deeper blacks. Raise it if dark areas lose detail." => "调低可获得更深沉的黑位，暗部细节丢失时可适当调高。",
++        "Brightness of the HUD, the menus and these overlays." => "调节游戏 HUD、菜单与本浮层的 HDR 纸白亮度。",
++        "Shows your character's view on foot and in vehicles. F7 switches views while you play. Requires game version 1.0.2.1." => {
++            "步行和驾驶时启用第一人称视角，游戏中按 F7 切换（需要游戏 1.0.2.1 版本）。"
++        }
++        "How wide the view is, measured horizontally at 16:9. Zoom still works." => "控制 16:9 下的水平视野宽度，不影响瞄准缩放。",
++        "Below 100% also reduces movement speed and steering at full tilt." => "低于 100% 时也会降低摇杆推满时的移动与转向速度。",
++        "Smooths jagged edges by blending several frames. Set to 0 to turn it off." => "通过混合多帧平滑锯齿，设为 0 关闭。",
++        "The longest streak the blur can make." => "动态模糊允许产生的最大拖影长度。",
++        "How strong the blur is." => "动态模糊的整体强度。",
++        "The most Frame Warp can turn the view in one frame. Above 1.9° the screen edges can blur." => {
++            "单帧内 Frame Warp 允许校正的最大视角偏移，超过 1.9° 可能导致画面边缘模糊。"
++        }
++        "How many display refreshes each frame lasts. Only sets the frame rate when the game's limit is zero." => {
++            "每帧跨越的显示器刷新次数，仅在游戏帧率上限为 0 时生效。"
++        }
++
++        // Advanced settings labels & descriptions
++        "Quality of shadows cast by nearby lights." => "近处光源投射阴影的质量。",
++        "Quality of ray-traced shadows cast by the sun." => "太阳光光线追踪阴影的质量。",
++        "Quality of ray-traced shadows cast by nearby lights." => "近处光源光线追踪阴影的质量。",
++        "Uses ray tracing for shadows cast by distant lights." => "对远处光源的阴影启用光线追踪。",
++        "Uses ray tracing for shadows of moving objects." => "对动态移动物体的阴影启用光线追踪。",
++        "Ray-tracing detail" => "光追结构细节",
++        "Quality of the structures the game uses to trace rays through the scene." => "控制场景光线追踪加速结构（BVH）的精度。",
++        "On-screen sun shadows" => "屏幕空间太阳阴影",
++        "Quality of sun shadows calculated from what is visible on screen." => "基于当前屏幕可见内容计算的太阳阴影质量。",
++        "Terrain shadows" => "地形高度阴影",
++        "Quality of shadows calculated from the height of the terrain." => "基于地形高度图计算的阴影质量。",
++        "See-through shadows" => "半透明物体阴影",
++        "Quality of shadows cast by see-through surfaces." => "透明/半透明表面投射阴影的质量。",
++        "Tinted shadows" => "彩色透光阴影",
++        "Lets see-through surfaces tint their shadows." => "允许半透明表面为其投射的阴影着色。",
++        "Quality of shadows cast by grass." => "草地投射阴影的质量。",
++        "Lets objects cast long shadows." => "允许物体投射拉长的远距离阴影。",
++        "Lets particles cast shadows." => "允许烟雾、火花等粒子投射阴影。",
++        "Quality of the soft edges of shadows." => "阴影柔和边缘的过滤质量。",
++        "Quality of light that bounces off surfaces." => "物体表面间接反射光照（GI）的质量。",
++        "Quality of effects such as fog and shafts of light." => "体积雾、丁达尔光束等体积效果质量。",
++        "Lighting" => "光照",
++        "Quality of the lighting in the scene." => "场景整体光照质量。",
++        "Fog lighting" => "体积雾光照",
++        "Quality of the lighting in fog and other effects in the air." => "空气中雾气及其他体积效果的光照质量。",
++        "Uncapped fog resolution" => "解除体积雾分辨率上限",
++        "Removes the resolution limit when tracing light through fog and similar effects." => "解除体积雾等大气效果光线步进的分辨率上限。",
++        "Quality of light passing through leaves, cloth and other thin surfaces." => "光线穿透树叶、布料等薄表面时的透射质量。",
++        "Light under the skin" => "次表面散射",
++        "Quality of light scattered just below surfaces such as skin." => "皮肤等半透明材质表面下的光线散射质量。",
++        "Lens flare resolution" => "镜头光晕分辨率",
++        "Resolution of lens flares as a fraction of the screen size." => "镜头光晕相对屏幕分辨率的比例。",
++        "Time of day" => "昼夜光影质量",
++        "Quality of lighting and other effects that change with the time of day." => "随昼夜时段变化的光照与大气效果质量。",
++        "Quality of the water in the scene." => "场景水体渲染质量。",
++        "Quality of reflections in mirrors." => "镜面反射质量。",
++        "Water lighting" => "水面光照",
++        "Quality of the lighting on water." => "水面光照效果质量。",
++        "Width of the reflection on water, in pixels." => "水面反射纹理的像素宽度。",
++        "Height of the reflection on water, in pixels." => "水面反射纹理的像素高度。",
++        "On-screen reflections on water" => "水面屏幕空间反射",
++        "Uses what is visible on screen to draw reflections on water." => "利用屏幕空间信息绘制水面反射。",
++        "Water movement" => "水体模拟",
++        "Surface waves" => "水面波浪",
++        "Quality of waves on the surface of the water." => "水面波浪起伏质量。",
++        "Water surface detail" => "水面细分细节",
++        "How finely the game divides the water surface into shapes." => "水面网格曲面细分精细度。",
++        "Reflection and shading samples" => "反射与遮蔽采样数",
++        "How many samples the game takes from the screen for reflections and shading where light is blocked." => {
++            "屏幕空间反射与环境光遮蔽的采样数量。"
++        }
++        "How far away grass keeps its detail." => "草地保持高细节的距离比例。",
++        "How far away objects keep their detail." => "物体保持高细节的距离比例。",
++        "How far away textures keep their detail." => "全局纹理保持高清晰度的距离比例。",
++        "High-detail material distance" => "高精度材质距离",
++        "How far away textures on high-detail materials keep their detail." => "高精度材质纹理保持细节的距离。",
++        "Medium-detail material distance" => "中精度材质距离",
++        "How far away textures on medium-detail materials keep their detail." => "中精度材质纹理保持细节的距离。",
++        "Low-detail material distance" => "低精度材质距离",
++        "How far away textures on low-detail materials keep their detail." => "低精度材质纹理保持细节的距离。",
++        "Building texture distance" => "建筑纹理距离",
++        "How far away building textures keep their detail." => "建筑物纹理保持细节的距离。",
++        "Object texture distance" => "物件纹理距离",
++        "How far away object textures keep their detail." => "场景物件纹理保持细节的距离。",
++        "Detailed model texture distance" => "高精度模型纹理距离",
++        "How far away textures on high-detail models keep their detail." => "高精度模型纹理保持细节的距离。",
++        "Standalone model texture distance" => "独立模型纹理距离",
++        "How far away textures keep their detail on high-detail models without a parent model." => {
++            "无父级模型的独立高精度模型纹理细节距离。"
++        }
++        "Distant model textures" => "远景模型纹理",
++        "How far away textures on distant models keep their detail." => "远景模型纹理保持细节的距离。",
++        "Far model textures, level 1" => "超远景纹理 1 级",
++        "How far away textures keep their detail on the first level of far models." => "第 1 级超远景模型的纹理细节距离。",
++        "Far model textures, level 2" => "超远景纹理 2 级",
++        "How far away textures keep their detail on the second level of far models." => "第 2 级超远景模型的纹理细节距离。",
++        "Far model textures, level 3" => "超远景纹理 3 级",
++        "How far away textures keep their detail on the third level of far models." => "第 3 级超远景模型的纹理细节距离。",
++        "Far model textures, level 4" => "超远景纹理 4 级",
++        "How far away textures keep their detail on the fourth level of far models." => "第 4 级超远景模型的纹理细节距离。",
++        "No part of the game is known to read this texture quality setting." => "目前未发现游戏任何模块读取此纹理质量项。",
++        "Texture streaming" => "纹理流式加载",
++        "Quality of texture loading as you move through the world." => "移动穿行地图时的纹理流式加载质量。",
++        "Texture upgrades per frame" => "每帧纹理升级上限",
++        "How many textures can switch to a higher level of detail in one frame." => "单帧最多允许升级到更高清晰度的纹理数量。",
++        "Texture detail bias" => "纹理细节偏移（Mip Bias）",
++        "Negative values sharpen textures and positive values soften them." => "负值让纹理更锐利，正值让纹理更柔和。",
++        "Resolution of decoration textures as a fraction of their full size." => "装饰贴图相对完整尺寸的分辨率比例。",
++        "Small object cutoff" => "小物件剔除阈值",
++        "Objects smaller than this are hidden, so lower values keep more objects visible." => "小于此阈值的远景小物件会被隐藏，数值越低保留越多细节。",
++        "Distant stand-ins" => "远景替代贴片",
++        "Quality of the flat images that stand in for distant objects." => "用于替代极远物体的平面贴片质量。",
++        "Engine sharpening" => "引擎锐化",
++        "No part of the game is known to read this extra sharpening strength." => "目前未发现游戏读取此额外锐化强度参数。",
++        "Quality of particles such as smoke, sparks and dust." => "烟雾、火花、灰尘等粒子特效质量。",
++        "Quality of the trees in the scene." => "场景树木渲染质量。",
++        "How many vehicles can appear in high detail at once." => "同时以高精度模型显示的载具数量上限。",
++        "Adjusts the level of detail the game chooses for vehicles." => "调整游戏为载具选择的细节等级（LOD）偏移。",
++        "Highest texture quality allowed for vehicles." => "允许载具使用的最高纹理质量。",
++        "Shows damage to vehicles and objects." => "启用载具和场景物体的损伤变形模型。",
++        "Character texture limit" => "角色纹理上限",
++        "Highest texture quality allowed for people." => "允许人物角色使用的最高纹理质量。",
++        "Accessory texture limit" => "配饰纹理上限",
++        "Highest texture quality allowed for people's accessories." => "允许角色配饰使用的最高纹理质量。",
++        "Highest texture quality allowed for weapons." => "允许武器使用的最高纹理质量。",
++        "How much GPU memory the game sets aside for hair." => "游戏为毛发渲染预留的显存预算。",
++        "Hair movement" => "毛发物理动态",
++        "Fur" => "皮毛",
++        "Quality of the fur the game draws." => "场景与动物皮毛的渲染质量。",
++        "Extra tree geometry" => "树木曲面细分",
++        "Divides tree surfaces into smaller shapes for finer detail." => "对树干与树枝表面进行曲面细分以呈现更精细轮廓。",
++        "Surface detail" => "表面曲面细分",
++        "How finely the game divides surfaces into smaller shapes." => "控制地形与物体表面的曲面细分精细度。",
++        "Surface depth" => "视差表面深度",
++        "Quality of the depth effect that makes flat textures look uneven." => "让平面贴图呈现凹凸立体感的视差深度质量。",
++        "Decals" => "贴花",
++        "Quality of markings applied to surfaces." => "弹孔、胎痕等表面贴花质量。",
++        "Snow, mud and sand" => "雪地、泥泞与沙地变形",
++        "Quality of surfaces that change shape, such as snow, mud and sand." => "雪地、泥地、沙地等可变形地表的质量。",
++        "Smooth map edges" => "地图抗锯齿（MSAA）",
++        "Uses multiple samples per pixel to smooth edges on the map." => "对地图界面使用多重采样抗锯齿平滑边缘。",
++        "Lets the GPU shade different parts of the picture at different levels of detail." => "允许显卡对画面不同区域使用可变着色率（VRS）。",
++        "Lets the game send calculations to a separate GPU queue." => "允许游戏将计算任务发送到独立异步计算队列。",
++        "Lets the game use separate queues for data transfers." => "允许游戏使用独立传输队列搬运显存数据。",
++        "No part of the game is known to read this second frame rate setting." => "目前未发现游戏读取此备用帧率项。",
++        "Engine graphics preset" => "引擎画质预设值",
++        "No part of the game is known to read this graphics preset number." => "目前未发现游戏读取此画质预设编号。",
++
++        // Controls & keybindings
++        "The [ and ] keys also change this while you play." => "游戏中也可按 [ 和 ] 键微调灵敏度。",
++        "Mouse speed in the weapon wheel and while the mouse moves the right stick." => "武器轮盘以及鼠标模拟右摇杆时的移动速度。",
++        "Moving the mouse up looks down." => "开启后鼠标上移视角向下看。",
++        "Also changes items inside the weapon wheel. Requires Extra PC keys." => "滚轮同时用于切换武器轮盘物品（需开启额外 PC 按键）。",
++        "How the optional Auto-sprint key works while you move. Match your controller layout in the game." => {
++            "移动时自动冲刺键的触发方式，请与游戏内手柄按键方案保持一致。"
++        }
++        "Separate keys for actions that share one controller button, such as headlights, diving and quick throw." => {
++            "为手柄上共用的动作（如车灯、俯冲、快速投掷）分配独立键盘按键。"
++        }
++        "Keeps on-foot controls in step with the controller layout chosen in the game." => {
++            "使步行操作映射与游戏内选择的手柄布局保持一致。"
++        }
++        "PC-style controls for driving and flying. Press F5 to temporarily use on-foot controls." => {
++            "驾驶与飞行启用 PC 风格键位；按 F5 可临时切回步行控制。"
++        }
++        "Camera auto-center" => "载具视角自动回正",
++        "When the vehicle camera moves back behind you. Auto waits 1.5 seconds after you move the mouse. Once active, press F8 to switch modes." => {
++            "控制载具镜头回正时机。“自动”会在停止移动鼠标 1.5 秒后回正；生效后按 F8 可切换模式。"
++        }
++        "Key binding" => "按键绑定",
++        "This action is unavailable." => "此操作当前不可用。",
++        "Reset mouse and keyboard" => "重置键鼠设置",
++        "Restores every mouse and keyboard setting and every key binding." => "将所有键鼠参数与按键绑定恢复为默认。",
++        "Click the key, then press the new one. Esc cancels." => "点击按键后按下新键即可改绑，按 Esc 取消。",
++        "Move forward" => "前进",
++        "Also accelerates with keyboard vehicle controls." => "启用键盘载具控制时同时作为油门加速。",
++        "Move backward" => "后退",
++        "Also brakes with keyboard vehicle controls." => "启用键盘载具控制时同时作为刹车/倒车。",
++        "Move left" => "向左移动",
++        "Also steers." => "驾驶时同时控制转向。",
++        "Move right" => "向右移动",
++        "Auto-sprint" => "自动冲刺",
++        "Hold while moving to use the selected sprint input." => "移动时按住以按选定方式触发冲刺。",
++        "Sprint / Confirm" => "冲刺 / 确认",
++        "Jump / Climb" => "跳跃 / 攀爬",
++        "Crouch" => "蹲伏",
++        "Dive" => "俯冲闪避",
++        "Requires Extra PC keys." => "需要开启“额外 PC 按键”。",
++        "Fire" => "开火",
++        "Aim" => "瞄准",
++        "Reload / Cancel" => "换弹 / 取消",
++        "Hold it, then pick with the mouse." => "按住后用鼠标选择。",
++        "Take cover" => "寻找掩体",
++        "Also fires from a car." => "在车内时同时用于开火。",
++        "While aiming on foot. Requires Extra PC keys." => "步行瞄准时生效（需开启额外 PC 按键）。",
++        "Special ability" => "特殊能力",
++        "Press both sticks at once with one key." => "一键模拟同时按下左右摇杆。",
++        "For land vehicles with keyboard vehicle controls." => "启用键盘载具控制时用于陆地载具。",
++        "Turn left" => "向左偏航",
++        "Turn right" => "向右偏航",
++        "Pitch forward" => "机头下俯",
++        "Lower the nose. Bind both pitch directions to use them." => "压低机头；需同时绑定上下俯仰才生效。",
++        "Pitch back" => "机头上仰",
++        "Raise the nose. Bind both pitch directions to use them." => "拉起机头；需同时绑定上下俯仰才生效。",
++        "Takes priority over quick throw while flying." => "飞行时优先于快速投掷生效。",
++        "Interact" => "互动",
++        "Phone" => "手机",
++        "D-pad left" => "十字键左",
++        "Also moves left in menus." => "菜单中同时用于向左移动。",
++        "Map" => "地图",
++        "Quick navigation" => "快捷导航",
++        "Hold it and press the Jump / Climb key to change the camera." => "按住并配合跳跃/攀爬键可切换镜头视角。",
++        "Mouse as right stick" => "鼠标模拟右摇杆",
++        "Hold to move the right stick with the mouse." => "按住后用鼠标控制右摇杆移动。",
++
++        // Frame generation status / facts / notices
++        "Generating now" => "当前生成中",
++        "Ready now" => "当前可用",
++        "After a restart" => "重启后生效",
++        "Not running" => "未运行",
++        "With upscaling on" => "需开启超分",
++        "Runs" => "实际运行",
++        "NVIDIA only" => "仅限 N 卡",
++        "Not in this session" => "本次会话未启用",
++        "Restart required" => "需要重启",
++        "Not installed" => "未安装",
++        "Unavailable" => "不可用",
++        "XeSS stays on until you restart the game. Auto then picks DLSS or FSR." => {
++            "XeSS 会持续运行直到重启游戏，重启后“自动”将优先选择 DLSS 或 FSR。"
++        }
++        "Turn on DLSS, FSR or XeSS upscaling. Frame generation needs it." => {
++            "请先开启 DLSS、FSR 或 XeSS 超分辨率，帧生成依赖超分运行。"
++        }
++        "On RTX 40, 3x and 4x need Unlock frame generation in the launcher and a restart." => {
++            "RTX 40 系开启 3x/4x 需在启动器打开“解锁帧生成”并重启游戏。"
++        }
++        "Turn on DLSS, FSR or XeSS upscaling, then restart the game." => "请开启 DLSS、FSR 或 XeSS 超分后重启游戏。",
++        "Frame generation does not support this game build." => "帧生成不支持当前游戏版本。",
++
++        // Performance limiter / advisor banner
++        "VRAM is full" => "显存已满",
++        "Shared GPU memory is low" => "共享显存不足",
++        "System memory is low" => "系统内存不足",
++        "Preparing shaders" => "正在准备着色器",
++        "GPU is the limit" => "当前瓶颈：显卡（GPU）",
++        "CPU is the limit" => "当前瓶颈：处理器（CPU）",
++        "Close background apps" => "请关闭占用资源的后台程序",
++        "Stutters should ease when this finishes" => "完成后卡顿将会缓解",
++        "Raise the frame rate limit in F10" => "可在 F10 中调高帧率上限",
++        "F10 has no higher frame rate limit" => "已达到 F10 最高帧率上限",
++        "Turn off Neural Rendering or lower the upscaling mode" => "请关闭神经渲染或降低超分档位",
++        "Turn on frame generation or lower the upscaling mode" => "请开启帧生成或降低超分档位",
++        "Turn on upscaling" => "请开启超分辨率",
++        "Lower the upscaling mode" => "请降低超分辨率档位",
++        "Close background apps. Lower graphics won't help" => "请关闭后台程序，降低画质无助于提帧",
++        "Turn on upscaling, then frame generation" => "请先开启超分，再开启帧生成",
++        "Turn on frame generation. Lower graphics won't help" => "请开启帧生成，降低画质无助于提帧",
++        _ => return launcher_locale::lookup(text),
++    };
++    Some(custom)
++}
++
++fn translate_dynamic(text: &str) -> Option<String> {
++    if let Some(rest) = text.strip_prefix("This run: ") {
++        return Some(format!("本次运行：{}", tr(rest)));
++    }
++    if let Some(inner) = text.strip_prefix("Auto (").and_then(|s| s.strip_suffix(')')) {
++        return Some(format!("自动 ({})", tr(inner)));
++    }
++    if let Some(rest) = text.strip_prefix("Capped at ").and_then(|s| s.strip_suffix(" FPS")) {
++        return Some(format!("帧率已限制为 {rest} FPS"));
++    }
++    if let Some(pct) = text.strip_suffix("% busy") {
++        if let Some(gpu_pct) = pct.strip_prefix("GPU ") {
++            return Some(format!("GPU 占用 {gpu_pct}%"));
++        }
++        return Some(format!("占用 {pct}%"));
++    }
++    if let Some(gb) = text.strip_suffix(" GB left") {
++        return Some(format!("剩余 {gb} GB"));
++    }
++    if let Some(n) = text.strip_suffix(" left") {
++        return Some(format!("剩余 {n}"));
++    }
++    if let Some(rate) = text.strip_suffix("x maximum") {
++        return Some(format!("最高 {rate}x"));
++    }
++    if let Some(name) = text.strip_suffix(" saved.") {
++        return Some(format!("{} 已保存。", tr(name)));
++    }
++    if let Some(idx) = text.find(" The environment variable ")
++        && let Some(var) = text[idx + " The environment variable ".len()..].strip_suffix(" fixes this value.")
++    {
++        let about = tr(&text[..idx]);
++        return Some(format!("{about}（环境变量 {var} 已锁定此项）"));
++    }
++    if let Some(name) = text.strip_suffix(" loads only when the game starts. Restart the game to use it.") {
++        return Some(format!("{name} 仅在游戏启动时加载，请重启游戏以启用。"));
++    }
++    if let Some(name) = text.strip_prefix("XeSS was chosen when the game started. Restart the game to use ").and_then(|s| s.strip_suffix('.')) {
++        return Some(format!("启动游戏时选择了 XeSS，请重启游戏以切换至 {name}。"));
++    }
++    if let Some(name) = text.strip_suffix(" needs an NVIDIA RTX GPU.") {
++        return Some(format!("{name} 需要 NVIDIA RTX 显卡。"));
++    }
++    if let Some(name) = text.strip_suffix(" stopped after repeated errors. Restart the game to try it again.") {
++        return Some(format!("{name} 因连续出错已停止，请重启游戏后重试。"));
++    }
++    if let Some(name) = text.strip_suffix(" frame generation is not installed. Install it under System in the launcher, then restart the game.") {
++        return Some(format!("{name} 帧生成运行库未安装，请在启动器“系统”页面安装后重启游戏。"));
++    }
++    if let Some(name) = text.strip_suffix(" was not loaded when the game started. On RTX 20 and 30, turn on Unlock frame generation or DLSS INT8 in the launcher, then restart the game.") {
++        return Some(format!("{name} 在游戏启动时未加载。RTX 20/30 系请在启动器开启“解锁帧生成”或 DLSS INT8 后重启游戏。"));
++    }
++    if let Some(most) = text.strip_prefix("FSR supports up to ").and_then(|s| s.strip_suffix("x.")) {
++        return Some(format!("FSR 最高支持 {most}x。"));
++    }
++    if let Some(most) = text.strip_prefix("XeSS supports up to ").and_then(|s| s.strip_suffix("x on this GPU.")) {
++        return Some(format!("当前显卡最高支持 XeSS {most}x。"));
++    }
++    if let Some(most) = text.strip_prefix("DLSS INT8 supports up to ").and_then(|s| s.strip_suffix("x on this GPU.")) {
++        return Some(format!("当前显卡最高支持 DLSS INT8 {most}x。"));
++    }
++    if let Some(most) = text.strip_prefix("DLSS supports up to ").and_then(|s| s.strip_suffix("x on this GPU and driver.")) {
++        return Some(format!("当前显卡与驱动最高支持 DLSS {most}x。"));
++    }
++    if let Some((head, tail)) = text.split_once(": ") {
++        // Status bar changes: "<label>: <value>, from the next start" or "<label>: <value> (<tag>)"
++        if let Some(val) = tail.strip_suffix(", from the next start") {
++            return Some(format!("{}：{}（下次启动生效）", tr(head), tr(val)));
++        }
++        if let Some(open) = tail.rfind(" (")
++            && tail.ends_with(')')
++        {
++            let val = &tail[..open];
++            let tag = &tail[open + 2..tail.len() - 1];
++            return Some(format!("{}：{}（{}）", tr(head), tr(val), tr(tag)));
++        }
++        // Only translate "<label>: <value>" when head matches a known setting label
++        if exact(head).is_some() {
++            return Some(format!("{}：{}", tr(head), tr(tail)));
++        }
++    }
++    None
++}
++
++pub(super) fn tr(text: &str) -> String {
++    if text.is_empty() {
++        return String::new();
++    }
++    if let Some(hit) = exact(text) {
++        return hit.to_owned();
++    }
++    if let Some(dynamic) = translate_dynamic(text) {
++        return dynamic;
++    }
++    // Handle multi-sentence notices joined by space (e.g. framegen advice + fallback suggestion)
++    if let Some((first, second)) = text.split_once(" Until then, ")
++        && let Some(running) = second.strip_suffix(" keeps running.")
++    {
++        return format!("{} 在此之前将继续使用 {}。", tr(first), tr(running));
++    }
++    if let Some((first, second)) = text.split_once(" To use frame generation now, pick ")
++        && let Some(alt) = second.strip_suffix('.')
++    {
++        return format!("{} 如需立即使用帧生成，请选择 {}。", tr(first), tr(alt));
++    }
++    text.to_owned()
++}
++
++pub(super) fn translate_view(view: &mut SettingsView) {
++    for tab in &mut view.tabs {
++        *tab = tr(tab);
++    }
++    if let Some(limit) = &mut view.limiter {
++        limit.headline = tr(&limit.headline);
++        if let Some(fig) = &mut limit.figure {
++            *fig = tr(fig);
++        }
++        if let Some(tip) = &mut limit.tip {
++            *tip = tr(tip);
++        }
++    }
++    for row in &mut view.rows {
++        match row {
++            Row::Heading { title, note, .. } => {
++                *title = tr(title);
++                if let Some(n) = note {
++                    *n = tr(n);
++                }
++            }
++            Row::Setting(setting) => {
++                setting.label = tr(&setting.label);
++                if let Some(tag) = &mut setting.tag {
++                    tag.text = tr(&tag.text);
++                }
++                match &mut setting.control {
++                    Control::Stepper { value, .. } | Control::Slider { value, .. } => {
++                        *value = tr(value);
++                    }
++                    Control::Key { text, .. } => {
++                        if matches!(text.as_str(), "Press a key" | "Unbound") {
++                            *text = tr(text);
++                        }
++                    }
++                    Control::Button(text) | Control::Fixed(text) => {
++                        *text = tr(text);
++                    }
++                    Control::Switch(_) => {}
++                }
++            }
++        }
++    }
++    view.info.title = tr(&view.info.title);
++    if let Some(notice) = &mut view.info.notice {
++        *notice = tr(notice);
++    }
++    view.info.about = tr(&view.info.about);
++    for (k, v) in &mut view.info.facts {
++        *k = tr(k);
++        *v = tr(v);
++    }
++    if let Some(status) = &mut view.status {
++        status.text = tr(&status.text);
++    }
++    for hint in &mut view.hints {
++        hint.action = tr(&hint.action);
++    }
++}
+diff --git a/crates/larp-overlay/src/settings/draw.rs b/crates/larp-overlay/src/settings/draw.rs
+index e9eb68d..1fd5885 100644
+--- a/crates/larp-overlay/src/settings/draw.rs
++++ b/crates/larp-overlay/src/settings/draw.rs
+@@ -49,7 +49,7 @@ fn header(c: &mut Canvas, t: &Theme, view: &SettingsView) {
+     let style = TextStyle::new(Face::SemiBold, 15.0);
+     let y = CLOSE.center().y;
+     let x = CLOSE.x + 10.0;
+-    let width = text(c, x, y, "Close", style, if hover { t.fg } else { t.muted });
++    let width = text(c, x, y, "关闭", style, if hover { t.fg } else { t.muted });
+     widgets::key_cap(c, t, Point::new(x + width + 8.0, y), "Esc");
+ }
+ 
+@@ -77,8 +77,8 @@ fn lead(c: &mut Canvas, t: &Theme, view: &SettingsView) {
+                 detail.push(' ');
+             }
+             detail.push_str(s);
+-            if !s.ends_with(['.', '!', '?']) {
+-                detail.push('.');
++            if !s.ends_with(['.', '!', '?', '。', '！', '？']) {
++                detail.push('。');
+             }
+         }
+         let y = if detail.is_empty() { middle } else { middle - 9.5 };
+@@ -187,10 +187,10 @@ fn vram(c: &mut Canvas, t: &Theme, memory: &Vram) {
+     card(c, t, VRAM);
+     let y = VRAM.y + 24.0;
+     let bold = TextStyle::new(Face::Bold, BODY.size);
+-    text(c, BAR.x, y, "VRAM in use", bold, t.fg);
++    text(c, BAR.x, y, "显存使用", bold, t.fg);
+     let gb = |bytes: u64| bytes as f64 / 1_073_741_824.0;
+     let limit = memory.target.unwrap_or(memory.budget);
+-    let suffix = if limit == 0 { " GB".into() } else { format!(" of {:.1} GB", gb(limit)) };
++    let suffix = if limit == 0 { " GB".into() } else { format!(" / {:.1} GB", gb(limit)) };
+     let x = BAR.right() - measure(&suffix, BODY);
+     let used = format!("{:.1}", gb(memory.used));
+     text(c, x - measure(&used, bold), y, &used, bold, t.fg);
+diff --git a/crates/larp-overlay/src/settings/layout.rs b/crates/larp-overlay/src/settings/layout.rs
+index 7a4ace6..782bb48 100644
+--- a/crates/larp-overlay/src/settings/layout.rs
++++ b/crates/larp-overlay/src/settings/layout.rs
+@@ -21,7 +21,7 @@ pub(super) const TITLE: TextStyle = TextStyle::new(Face::Heading, 18.0);
+ pub(super) const NOTE: TextStyle = TextStyle::new(Face::Regular, 14.0);
+ pub(super) const VALUE: TextStyle = TextStyle::new(Face::SemiBold, 15.5);
+ pub(super) const BODY: TextStyle = TextStyle::new(Face::Regular, 14.5);
+-pub(super) const RESET: &str = "Reset to default";
++pub(super) const RESET: &str = "恢复默认";
+ 
+ pub(super) fn tabs(view: &SettingsView) -> impl Iterator<Item = (usize, Rect)> + '_ {
+     const GAP: f32 = 2.0;
+diff --git a/crates/larp-overlay/src/text.rs b/crates/larp-overlay/src/text.rs
+index 6a6bb74..37240f2 100644
+--- a/crates/larp-overlay/src/text.rs
++++ b/crates/larp-overlay/src/text.rs
+@@ -42,6 +42,30 @@ impl TextStyle {
+ const EM: f32 = 1000.0;
+ const CAP_HEIGHT: f32 = 686.0;
+ 
++fn load_system_font(paths: &[&str]) -> Option<&'static FontRef<'static>> {
++    for path in paths {
++        let Ok(bytes) = std::fs::read(path) else { continue };
++        let leaked: &'static [u8] = Box::leak(bytes.into_boxed_slice());
++        if let Ok(font) = FontRef::try_from_slice_and_index(leaked, 0) {
++            return Some(Box::leak(Box::new(font)));
++        }
++    }
++    None
++}
++
++fn is_cjk(c: char) -> bool {
++    matches!(
++        c as u32,
++        0x2E80..=0x2FFF
++            | 0x3000..=0x303F
++            | 0x3400..=0x4DBF
++            | 0x4E00..=0x9FFF
++            | 0xF900..=0xFAFF
++            | 0xFE30..=0xFE4F
++            | 0xFF00..=0xFFEF
++    )
++}
++
+ impl Face {
+     fn font(self) -> &'static FontRef<'static> {
+         static FONTS: LazyLock<[FontRef<'static>; 6]> = LazyLock::new(|| {
+@@ -57,10 +81,35 @@ impl Face {
+         });
+         &FONTS[self as usize]
+     }
++
++    fn cjk_font(self) -> Option<&'static FontRef<'static>> {
++        static REGULAR: LazyLock<Option<&'static FontRef<'static>>> = LazyLock::new(|| {
++            load_system_font(&[
++                r"C:\Windows\Fonts\msyh.ttc",
++                r"C:\Windows\Fonts\msyh.ttf",
++                r"C:\Windows\Fonts\simhei.ttf",
++                r"C:\Windows\Fonts\simsun.ttc",
++            ])
++        });
++        static BOLD: LazyLock<Option<&'static FontRef<'static>>> = LazyLock::new(|| {
++            load_system_font(&[
++                r"C:\Windows\Fonts\msyhbd.ttc",
++                r"C:\Windows\Fonts\msyhbd.ttf",
++                r"C:\Windows\Fonts\simhei.ttf",
++                r"C:\Windows\Fonts\msyh.ttc",
++            ])
++        });
++        match self {
++            Self::Regular => *REGULAR,
++            Self::SemiBold | Self::Bold | Self::Heading | Self::ItalicBold | Self::ItalicBlack => {
++                (*BOLD).or(*REGULAR)
++            }
++        }
++    }
+ }
+ 
+ enum Mark {
+-    Glyph(GlyphId),
++    Glyph(GlyphId, bool),
+     Arrow { left: bool },
+ }
+ 
+@@ -68,16 +117,18 @@ enum Mark {
+ // at paint time, so changing the output scale cannot change a line break.
+ #[derive(Clone, Copy)]
+ struct Pen {
++    face: Face,
+     font: &'static FontRef<'static>,
+     unit: f32,
+     tracking: f32,
+-    previous: Option<GlyphId>,
++    previous: Option<(GlyphId, bool)>,
+     advance: f32,
+ }
+ 
+ impl Pen {
+     fn new(style: TextStyle) -> Self {
+         Self {
++            face: style.face,
+             font: style.face.font(),
+             unit: style.size.max(0.0) / EM,
+             tracking: if style.face == Face::ItalicBlack { -0.01 * EM } else { 0.0 },
+@@ -99,14 +150,24 @@ impl Pen {
+         }
+         let mut id = self.font.glyph_id(c);
+         if id.0 == 0 {
++            if let Some(cjk) = self.face.cjk_font() {
++                let cid = cjk.glyph_id(c);
++                if cid.0 != 0 {
++                    let scale = EM / cjk.units_per_em().unwrap_or(EM);
++                    self.previous = Some((cid, true));
++                    let x = self.width();
++                    self.advance += cjk.h_advance_unscaled(cid) * scale;
++                    return (Mark::Glyph(cid, true), x);
++                }
++            }
+             id = self.font.glyph_id('?');
+         }
+-        if let Some(previous) = self.previous.replace(id) {
++        if let Some((previous, false)) = self.previous.replace((id, false)) {
+             self.advance += self.font.kern_unscaled(previous, id) + self.tracking;
+         }
+         let x = self.width();
+         self.advance += self.font.h_advance_unscaled(id);
+-        (Mark::Glyph(id), x)
++        (Mark::Glyph(id, false), x)
+     }
+ }
+ 
+@@ -140,6 +201,11 @@ pub fn wrap(text: &str, style: TextStyle, width: f32, most: usize) -> Vec<String
+         for (i, c) in rest.char_indices() {
+             if c.is_whitespace() {
+                 space = Some(i);
++            } else if i > 0
++                && is_cjk(c)
++                && !matches!(c, '，' | '。' | '、' | '；' | '：' | '！' | '？' | '）' | '】' | '》' | '”' | '’')
++            {
++                space = Some(i);
+             }
+             pen.push(c);
+             if pen.width() > width {
+@@ -187,6 +253,7 @@ pub fn baseline(middle: f32, style: TextStyle) -> f32 {
+ #[derive(Clone, Copy, PartialEq, Eq, Hash)]
+ struct Key {
+     face: Face,
++    fallback: bool,
+     size_bits: u32,
+     glyph: GlyphId,
+     quarter: u8,
+@@ -202,9 +269,14 @@ struct Mask {
+ 
+ impl Mask {
+     fn rasterize(key: Key) -> Self {
+-        let font = key.face.font();
++        let font = if key.fallback {
++            key.face.cjk_font().unwrap_or_else(|| key.face.font())
++        } else {
++            key.face.font()
++        };
++        let em = if key.fallback { font.units_per_em().unwrap_or(EM) } else { EM };
+         // ab_glyph's scale is ascent minus descent, not the em size.
+-        let scale = f32::from_bits(key.size_bits) * font.height_unscaled() / EM;
++        let scale = f32::from_bits(key.size_bits) * font.height_unscaled() / em;
+         let glyph = key.glyph.with_scale_and_position(scale, point(f32::from(key.quarter) * 0.25, 0.0));
+         let Some(outline) = font.outline_glyph(glyph) else {
+             return Self::default(); // Spaces.
+@@ -300,10 +372,11 @@ pub(crate) fn draw(canvas: &mut Canvas, at: Point, text: &str, style: TextStyle,
+             let (mark, offset) = pen.push(c);
+             let x = at.x + offset;
+             match mark {
+-                Mark::Glyph(glyph) => {
++                Mark::Glyph(glyph, fallback) => {
+                     let quarters = (x * scale * 4.0).round() as i32;
+                     let key = Key {
+                         face: style.face,
++                        fallback,
+                         size_bits: pixels.to_bits(),
+                         glyph,
+                         quarter: quarters.rem_euclid(4) as u8,
